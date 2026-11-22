@@ -51,6 +51,12 @@ Best (engine's move, or ≤0.5) · Excellent ≤2 · Good ≤5 · Inaccuracy ≤
 **Brilliant** = best move that leaves material en prise (a sacrifice) and keeps a good position.
 These are approximations; chess.com does not publish its exact rules.
 
+**Explain button:** for Inaccuracy/Mistake/Miss/Blunder, `analyze.py` writes plain-language reasons
+(`explain` in the JSON, from rule-based checks: allowed mate, hanging piece, fork, material lost over the
+engine line, lost castling rights, king-side pawn pushes; plus why the best move is better). The page shows
+them behind an "Explain" button with a red arrow for the opponent's best reply. `--rerender` fills in
+explanations for older JSON files (a short Stockfish run on the bad moves only).
+
 ## Files
 
 - `analyze.py`: runs Stockfish, classifies moves, prints the table, writes the review page.

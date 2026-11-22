@@ -79,6 +79,13 @@ svg.arrows { position: absolute; inset: 0; width: 100%; height: 100%; animation:
 .comment p { margin: 8px 0 0; color: var(--muted);
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .comment .line { font-family: ui-monospace, monospace; font-size: 13px; color: var(--text); }
+.comment.open { overflow-y: auto; }
+.comment.open p { display: block; -webkit-line-clamp: unset; color: var(--text); }
+.comment.open p b { color: #fff; }
+.xbtn { flex: none; background: #4a5b77; color: #fff; border: 0; border-radius: 4px; padding: 3px 9px;
+  font: 700 12px/1.3 system-ui, sans-serif; cursor: pointer; }
+.xbtn:hover { background: #5a6d8d; }
+.xbtn.on { background: var(--panel2); color: var(--muted); }
 
 .controls { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
 .controls button, .tools button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
@@ -266,16 +273,20 @@ function drawBoard(prev) {
     const left = Math.min((c + 1) * 12.5 - 3.6, 100 - 4.8), top = Math.max(r * 12.5 - 1.4, .3);
     ov += `<span class="badge" style="left:${left}%;top:${top}%;background:${col(m.label)}">${SYM[m.label]}</span>`;
   }
-  if (m && m.loss > 2 && m.best_uci !== m.uci) {
-    const [c1, r1] = sqPos(m.best_uci.slice(0, 2)), [c2, r2] = sqPos(m.best_uci.slice(2, 4));
+  const arrow = (uci, color, id) => {
+    const [c1, r1] = sqPos(uci.slice(0, 2)), [c2, r2] = sqPos(uci.slice(2, 4));
     const x1 = c1 + .5, y1 = r1 + .5, x2 = c2 + .5, y2 = r2 + .5;
     const len = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / len, uy = (y2 - y1) / len;
     const ex = x2 - ux * .32, ey = y2 - uy * .32;
-    ov += `<svg class="arrows" viewBox="0 0 8 8"><defs><marker id="ah" markerWidth="3" markerHeight="3" refX="1.4" refY="1.5" orient="auto">
-      <path d="M0,0 L3,1.5 L0,3 z" fill="#5fbf3c"/></marker></defs>
-      <line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="#5fbf3c" stroke-width=".2" stroke-linecap="round"
-        opacity=".85" marker-end="url(#ah)"/></svg>`;
-  }
+    return `<defs><marker id="${id}" markerWidth="3" markerHeight="3" refX="1.4" refY="1.5" orient="auto">
+      <path d="M0,0 L3,1.5 L0,3 z" fill="${color}"/></marker></defs>
+      <line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width=".2" stroke-linecap="round"
+        opacity=".85" marker-end="url(#${id})"/>`;
+  };
+  let arrows = "";
+  if (m && m.loss > 2 && m.best_uci !== m.uci) arrows += arrow(m.best_uci, "#5fbf3c", "ah");
+  if (m && explaining(m) && m.reply_uci) arrows += arrow(m.reply_uci, "#e5432f", "ahr");
+  if (arrows) ov += `<svg class="arrows" viewBox="0 0 8 8">${arrows}</svg>`;
   document.getElementById("overlay").innerHTML = ov;
 }
 
@@ -311,8 +322,15 @@ function drawSummary() {
      <div class="n" style="color:${col(l)}">${G.counts[1][l] || 0}</div>`).join("");
 }
 
+let explainOpen = false;
+const canExplain = m => !!(m && m.explain && m.explain.length);
+const explaining = m => explainOpen && canExplain(m);
+const bold = t => t.replace(/(\S+) \(/g, "<b>$1</b> (");
+
 function drawComment() {
   const el = document.getElementById("comment");
+  el.classList.toggle("open", ply > 0 && explaining(G.moves[ply - 1]));
+  el.scrollTop = 0;
   if (ply === 0) {
     el.innerHTML = `<div class="headline">Starting position</div>
       <p>${G.white} vs ${G.black} · ${G.result} ${G.termination ? "· " + G.termination : ""}</p>
@@ -326,7 +344,13 @@ function drawComment() {
              <p class="line">${m.line}</p>`;
   else if (m.label === "Brilliant") body += `<p>A strong sacrifice: the engine's top choice even though material is left hanging.</p>`;
   else if (m.label === "Great") body += `<p>The only good move here: every alternative was much worse.</p>`;
-  el.innerHTML = `<div class="headline">${dot(m.label)}<span>${no}${m.san} ${TEXT[m.label]}</span><span class="ev">${m.eval}</span></div>${body}`;
+  if (explaining(m))
+    body = m.explain.map(t => `<p>${bold(t)}</p>`).join("") +
+           (m.reply_uci ? `<p style="color:var(--muted)">Red arrow: your opponent's best reply. Green arrow: the better move.</p>` : "");
+  const btn = canExplain(m) ? `<button class="xbtn${explainOpen ? " on" : ""}" id="bExplain" title="Explain (E)">${explainOpen ? "Hide" : "Explain"}</button>` : "";
+  el.innerHTML = `<div class="headline">${dot(m.label)}<span>${no}${m.san} ${TEXT[m.label]}</span><span class="ev">${m.eval}</span>${btn}</div>${body}`;
+  const b = document.getElementById("bExplain");
+  if (b) b.onclick = toggleExplain;
 }
 
 function drawMoves() {
@@ -361,6 +385,7 @@ function drawGraph() {
   document.getElementById("gTop").innerHTML = top;
 }
 
+function toggleExplain() { explainOpen = !explainOpen; drawBoard(); drawComment(); }
 function go(p) { const prev = ply; ply = Math.max(0, Math.min(N, p)); render(prev); }
 function render(prev) { drawBoard(prev); drawEval(); drawPlayers(); drawComment(); drawMoves(); drawGraph(); }
 function keyJump(dir) {
@@ -386,10 +411,11 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Home") go(0);
   else if (e.key === "End") go(N);
   else if (e.key === "f") { flip = !flip; render(); }
+  else if (e.key === "e") { if (ply && canExplain(G.moves[ply - 1])) toggleExplain(); }
   else return;
   e.preventDefault();
 });
-document.getElementById("hint").textContent = `Stockfish depth ${G.depth} · ← → step · Home/End · F flip`;
+document.getElementById("hint").textContent = `Stockfish depth ${G.depth} · ← → step · Home/End · F flip · E explain`;
 drawWood(); drawSummary(); render();
 </script>
 </body>

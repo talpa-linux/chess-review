@@ -60,6 +60,261 @@ def classify(loss, is_best, sacrifice, only_move, wp_before, wp_after, prev_bad)
     return "Blunder ??"
 
 
+# ---------------------------------------------------------------------------
+# "Explain" feature: plain-language reasons why a move was bad and why the
+# engine's move was better. Rule-based (python-chess), no extra engine time.
+# ---------------------------------------------------------------------------
+NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
+         chess.ROOK: "rook", chess.QUEEN: "queen", chess.KING: "king"}
+EXPLAIN_LABELS = ("Inaccuracy", "Mistake", "Miss", "Blunder")
+
+
+def material(board, color):
+    """Material of `color` minus the opponent's, in pawns."""
+    s = 0
+    for p in board.piece_map().values():
+        s += VALUES[p.piece_type] * (1 if p.color == color else -1)
+    return s
+
+
+def line_gain(board, pv, color, plies=8):
+    """Material `color` gains (negative = loses) along the first `plies` moves of `pv`."""
+    b = board.copy(stack=False)
+    start = material(b, color)
+    for mv in pv[:plies]:
+        if not b.is_legal(mv):
+            break
+        b.push(mv)
+    return material(b, color) - start
+
+
+def captured_piece(board, move):
+    if board.is_en_passant(move):
+        return chess.PAWN
+    p = board.piece_at(move.to_square)
+    return p.piece_type if p else None
+
+
+def say_move(board, move, own):
+    """'Nxe5 (your knight takes the pawn on e5)'. `own` = it's the user's side moving."""
+    who, them = ("your", "their") if own else ("their", "your")
+    san = board.san(move)
+    if board.is_castling(move):
+        return f"{san} ({'you castle' if own else 'they castle'})"
+    pt = board.piece_type_at(move.from_square)
+    sq = chess.square_name(move.to_square)
+    cap = captured_piece(board, move)
+    if cap:
+        txt = f"{who} {NAMES[pt]} takes {them} {NAMES[cap]} on {sq}"
+    else:
+        txt = f"{who} {NAMES[pt]} goes to {sq}"
+    if move.promotion:
+        txt += f" and becomes a {NAMES[move.promotion]}"
+    return f"{san} ({txt})"
+
+
+def fork_targets(board, move):
+    """After `move` is played on a copy, list the enemy pieces the moved piece attacks that are
+    worth attacking (the king, anything more valuable, or anything undefended)."""
+    b = board.copy(stack=False)
+    mover = b.turn
+    b.push(move)
+    sq = move.to_square
+    me = b.piece_at(sq)
+    if me is None or b.is_attacked_by(not mover, sq) and not b.is_attacked_by(mover, sq):
+        return []   # the forking piece can simply be taken
+    out = []
+    for t in b.attacks(sq):
+        p = b.piece_at(t)
+        if p and p.color != mover and p.piece_type != chess.PAWN:
+            if (p.piece_type == chess.KING or VALUES[p.piece_type] > VALUES[me.piece_type]
+                    or not b.is_attacked_by(not mover, t)):
+                out.append((p.piece_type, t))
+    return out if len(out) >= 2 else []
+
+
+def piece_list(targets):
+    names = [f"{NAMES[pt]}" + ("" if pt == chess.KING else f" on {chess.square_name(s)}") for pt, s in targets]
+    return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def worth(n):
+    n = abs(n)
+    if n >= 9: return "about a queen's worth of material"
+    if n >= 5: return "about a rook's worth of material"
+    if n >= 3: return "a piece (about 3 pawns' worth)"
+    if n >= 2: return "about two pawns"
+    return "a pawn"
+
+
+def explain_bad(board, move, reply_pv, reply_score):
+    """Why the played move is bad. `board` = position before the move."""
+    color = board.turn
+    after = board.copy(stack=False)
+    after.push(move)
+    if after.is_checkmate() or after.is_game_over() or not reply_pv:
+        return []
+    reply = reply_pv[0]
+    s = reply_score.pov(color)
+    if s.is_mate() and s.mate() < 0:
+        n = -s.mate()
+        if n == 1:
+            return [f"This allows checkmate: {say_move(after, reply, False)} is mate."]
+        return [f"This lets your opponent force checkmate in {n} moves, starting with {say_move(after, reply, False)}."]
+
+    out = []
+    # what the opponent wins, counted from before this move (so a fair trade counts as 0)
+    gain = -line_gain(board, [move] + list(reply_pv), color, plies=9)
+    cap = captured_piece(after, reply)
+    forks = fork_targets(after, reply)
+    if forks and gain >= 2:
+        pt = NAMES[after.piece_type_at(reply.from_square)]
+        out.append(f"This allows a fork: after {say_move(after, reply, False)}, their {pt} attacks your "
+                   f"{piece_list(forks)} at the same time, and you can't save everything.")
+    elif cap and cap != chess.PAWN and gain >= 2:
+        sq = reply.to_square
+        name = NAMES[cap]
+        if sq == move.to_square:
+            why = f"You moved your {name} to {chess.square_name(sq)}, where it can be taken"
+        elif board.is_attacked_by(not color, sq) and not after.is_attacked_by(color, sq):
+            why = f"Your {name} on {chess.square_name(sq)} was already under attack and this move didn't save it"
+        elif board.is_attacked_by(color, sq) and not after.is_attacked_by(color, sq):
+            why = f"This move stopped protecting your {name} on {chess.square_name(sq)}"
+        else:
+            why = f"After this move your {name} on {chess.square_name(sq)} can be taken"
+        free = "" if after.is_attacked_by(color, sq) else " for free"
+        out.append(f"{why}: {say_move(after, reply, False)} wins it{free}.")
+    elif gain >= 1:
+        hits = threatened(after, reply)
+        att = (f", attacking your {piece_list(hits)}" if hits else "")
+        out.append(f"After {say_move(after, reply, False)}{att}, you end up losing {worth(gain)} "
+                   f"over the next few moves.")
+
+    # Positional reasons a beginner can act on.
+    king_sq = board.king(color)
+    moved = board.piece_type_at(move.from_square)
+    lost_k = board.has_kingside_castling_rights(color) and not after.has_kingside_castling_rights(color)
+    lost_q = board.has_queenside_castling_rights(color) and not after.has_queenside_castling_rights(color)
+    if not board.is_castling(move) and (lost_k or lost_q):
+        side = "castle" if lost_k and lost_q else ("castle kingside" if lost_k else "castle queenside")
+        out.append(f"Moving your {NAMES[moved]} also gives up your right to {side}, "
+                   "so your king can get stuck in the middle of the board.")
+    elif (moved == chess.PAWN and chess.square_file(move.from_square) in (5, 6) and king_sq is not None
+          and chess.square_file(king_sq) >= 4 and board.fullmove_number <= 20
+          and chess.square_rank(move.from_square) == (1 if color else 6)):
+        out.append("Pushing a pawn in front of your king weakens its shelter and opens lines "
+                   "your opponent can attack along.")
+    if not out:
+        out.append("You don't lose material right away, but this gives your opponent the better position. "
+                   f"Their best reply is {say_move(after, reply, False)}.")
+    return out
+
+
+def threatened(board, move):
+    """Pieces (not pawns/king) the moved piece attacks after `move` that are undefended or worth more."""
+    b = board.copy(stack=False)
+    mover = b.turn
+    b.push(move)
+    me = b.piece_at(move.to_square)
+    out = []
+    for t in b.attacks(move.to_square):
+        p = b.piece_at(t)
+        if (p and p.color != mover and p.piece_type not in (chess.PAWN, chess.KING)
+                and (VALUES[p.piece_type] > VALUES[me.piece_type] or not b.is_attacked_by(not mover, t))):
+            out.append((p.piece_type, t))
+    return out
+
+
+def explain_best(board, best_pv, best_score, played, played_reply_pv):
+    """Why the engine's move is better. `board` = position before the move."""
+    color = board.turn
+    best = best_pv[0]
+    s = best_score.pov(color)
+    head = f"Better was {say_move(board, best, True)}"
+    if s.is_mate() and s.mate() > 0:
+        return [f"{head}: it's checkmate!" if s.mate() == 1 else
+                f"{head}, which forces checkmate in {s.mate()} moves."]
+    gain = line_gain(board, best_pv, color)
+    forks = fork_targets(board, best)
+    cap = captured_piece(board, best)
+    pt = NAMES[board.piece_type_at(best.from_square)]
+    if forks and gain >= 2:
+        return [f"{head}. It's a fork: your {pt} attacks their {piece_list(forks)} at once, "
+                f"so you win {worth(gain)}."]
+    if cap and gain >= 2:
+        to = best.to_square
+        b = board.copy(stack=False); b.push(best)
+        free = " It's free: nothing can take back." if not b.is_attacked_by(not color, to) else ""
+        return [f"{head}, winning {worth(gain)}.{free}"]
+    if gain >= 2:
+        return [f"{head}. Following the engine's line, you'd win {worth(gain)} in a few moves."]
+    # Did the best move save a piece that the played move lost?
+    after_played = board.copy(stack=False); after_played.push(played)
+    lost = -line_gain(after_played, played_reply_pv or [], color)
+    if lost >= 2 and line_gain(board, best_pv, color) > -2:
+        if (board.piece_at(best.from_square) and board.is_attacked_by(not color, best.from_square)):
+            return [f"{head}, which moves your {pt} out of danger and keeps your material safe."]
+        return [f"{head}, which keeps all your pieces safe."]
+    if board.gives_check(best):
+        return [f"{head}, putting their king in check and keeping the pressure on."]
+    if board.is_castling(best):
+        return [f"{head}. Castling tucks your king away safely and brings your rook into the game."]
+    hits = threatened(board, best)
+    if hits:
+        return [f"{head}, attacking their {piece_list(hits)} so they have to react."]
+    back = 0 if color else 7
+    if (board.piece_type_at(best.from_square) in (chess.KNIGHT, chess.BISHOP)
+            and chess.square_rank(best.from_square) == back and board.fullmove_number <= 15):
+        return [f"{head}. It brings a new piece into the game, which matters most in the opening."]
+    if (board.piece_type_at(best.from_square) == chess.PAWN and chess.square_file(best.to_square) in (3, 4)
+            and board.fullmove_number <= 15):
+        return [f"{head}. It grabs space in the centre and opens lines for your pieces."]
+    if cap:
+        return [f"{head}. Taking keeps the material balance in your favour."]
+    return [f"{head}. There's no quick trick here: the engine simply rates your position clearly better "
+            f"after it (try the engine line below to see the idea)."]
+
+
+def explain(board, move, best_pv, best_score, reply_pv, reply_score, label, prev_label):
+    if label not in EXPLAIN_LABELS or move == best_pv[0]:
+        return []
+    out = []
+    if label == "Miss":
+        out.append("Your opponent's last move was a mistake, but this move didn't take advantage of it.")
+    out += explain_bad(board, move, reply_pv, reply_score)
+    out += explain_best(board, best_pv, best_score, move, reply_pv)
+    return out
+
+
+def backfill_explanations(data, engine_path, depth=16):
+    """Add 'explain' and 'reply_uci' to saved analysis that predates the Explain feature."""
+    todo = [i for i, m in enumerate(data["moves"]) if m["label"] in EXPLAIN_LABELS and "explain" not in m]
+    if not todo:
+        return False
+    engine = chess.engine.SimpleEngine.popen_uci(engine_path)
+    for i in todo:
+        m = data["moves"][i]
+        board = chess.Board(data["moves"][i - 1]["fen"] if i else data["startFen"])
+        move = chess.Move.from_uci(m["uci"])
+        prev = data["moves"][i - 1]["label"] if i else ""
+        bi = engine.analyse(board, chess.engine.Limit(depth=depth))
+        board.push(move)
+        if board.is_game_over():
+            board.pop(); m["explain"] = []; continue
+        ri = engine.analyse(board, chess.engine.Limit(depth=depth))
+        board.pop()
+        best_pv = [chess.Move.from_uci(m["best_uci"])] + (bi["pv"][1:] if bi["pv"][0].uci() == m["best_uci"] else [])
+        m["explain"] = explain(board, move, best_pv, bi["score"], ri["pv"], ri["score"], m["label"], prev)
+        m["reply_uci"] = ri["pv"][0].uci()
+    engine.quit()
+    return True
+
+
+def engine_path(args):
+    return (args.engine or os.environ.get("STOCKFISH") or shutil.which("stockfish")
+            or shutil.which("stockfish.exe") or "/usr/games/stockfish")
+
+
 def write_review(data, out):
     """Render the graphical review page from analysis data (also saved as JSON for re-rendering)."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -87,7 +342,10 @@ def main():
     args = ap.parse_args()
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
-        write_review(json.load(open(args.rerender)), out)
+        data = json.load(open(args.rerender))
+        if backfill_explanations(data, engine_path(args)):
+            print("Added move explanations to the saved analysis.")
+        write_review(data, out)
         print(f"Review page: {out}"); return
 
     text = open(args.pgn, encoding="utf-8").read() if args.pgn else sys.stdin.read()
@@ -95,9 +353,7 @@ def main():
     if game is None or not list(game.mainline_moves()):
         sys.exit("Could not read any moves from that PGN.")
 
-    path = (args.engine or os.environ.get("STOCKFISH") or shutil.which("stockfish")
-            or shutil.which("stockfish.exe") or "/usr/games/stockfish")
-    engine = chess.engine.SimpleEngine.popen_uci(path)
+    engine = chess.engine.SimpleEngine.popen_uci(engine_path(args))
     engine.configure({"Threads": max(1, (shutil.os.cpu_count() or 2) - 2), "Hash": 1024})
 
     board = game.board()
@@ -157,6 +413,11 @@ def main():
                      and hanging_value(board, color) - captured_val >= hang_before + 2)
         label = classify(loss, is_best, sacrifice, only_move, wp_before, wp_after, prev_bad)
         prev_bad = label.startswith(("Mistake", "Blunder"))
+        board.pop()
+        reply_pv = nxt[0]["pv"] if nxt else []
+        why = explain(board, move, info[0]["pv"], info[0]["score"], reply_pv,
+                      after_score, label.split()[0], records[-1]["label"] if records else "")
+        board.push(move)
 
         acc[color].append(max(0, min(100, 103.1668 * math.exp(-0.04354 * loss) - 3.1669)))
         key = label.split()[0]
@@ -175,6 +436,7 @@ def main():
             "loss": round(loss, 1), "best_san": tmp.san(best_move), "best_uci": best_move.uci(),
             "line": tmp.variation_san(info[0]["pv"][:8]),
             "check": board.is_check(),
+            "explain": why, "reply_uci": reply_pv[0].uci() if reply_pv else "",
         })
 
     print()
