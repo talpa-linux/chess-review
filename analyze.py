@@ -31,17 +31,24 @@ def hanging_value(board: chess.Board, color: chess.Color) -> int:
     for sq, piece in board.piece_map().items():
         if piece.color != color or piece.piece_type in (chess.PAWN, chess.KING):
             continue
-        attackers = board.attackers(not color, sq)
+        # Drop attackers pinned to their king, unless the capture stays on the pin line.
+        attackers = chess.SquareSet(a for a in board.attackers(not color, sq)
+                                    if sq in board.pin(not color, a))
+        defended = bool(board.attackers(color, sq))
+        if defended:  # a king cannot capture a defended piece
+            attackers.discard(board.king(not color))
         if not attackers:
             continue
         cheapest = min(VALUES[board.piece_type_at(a)] for a in attackers)
-        if not board.attackers(color, sq) or cheapest < VALUES[piece.piece_type]:
-            total = max(total, VALUES[piece.piece_type] - (0 if not board.attackers(color, sq) else cheapest))
+        if not defended or cheapest < VALUES[piece.piece_type]:
+            total = max(total, VALUES[piece.piece_type] - (cheapest if defended else 0))
     return total
 
 
 def classify(loss, is_best, sacrifice, only_move, wp_before, wp_after, prev_bad):
-    if is_best and sacrifice and wp_after > 55:
+    # Sacrifices rated Best or Excellent (loss <= 2) count: at normal depths
+    # Stockfish often flips between near-equal moves from run to run.
+    if (is_best or loss <= 2) and sacrifice and wp_after > 55:
         return "Brilliant !!"
     if is_best and only_move:
         return "Great !"
@@ -391,6 +398,7 @@ def main():
         captured = board.piece_at(move.to_square)
         captured_val = VALUES[captured.piece_type] if captured else 0
         recapture = board.move_stack and board.peek().to_square == move.to_square
+        was_check = board.is_check()
         board.push(move)
 
         nxt = infos[i + 1]
@@ -409,8 +417,12 @@ def main():
         loss = max(0.0, wp_before - wp_after)
         only_move = (not recapture and len(info) > 1
                      and wp_before - win_pct(info[1]["score"], color) >= 20)
+        # A sacrifice either puts new material en prise, or leaves an already
+        # attacked piece hanging instead of saving it (not forced by check).
+        hang_after = hanging_value(board, color) - captured_val
         sacrifice = (not board.is_checkmate()
-                     and hanging_value(board, color) - captured_val >= hang_before + 2)
+                     and (hang_after >= hang_before + 2
+                          or (not was_check and hang_before >= 2 and hang_after >= hang_before)))
         label = classify(loss, is_best, sacrifice, only_move, wp_before, wp_after, prev_bad)
         prev_bad = label.startswith(("Mistake", "Blunder"))
         board.pop()

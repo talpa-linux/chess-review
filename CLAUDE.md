@@ -48,7 +48,9 @@ graphical review page (wood board, move animations, move classifications, eval g
 Best (engine's move, or ≤0.5) · Excellent ≤2 · Good ≤5 · Inaccuracy ≤10 · Mistake ≤20 · Blunder >20.
 **Miss** = the opponent just made a mistake/blunder and this move failed to punish it (loss ≥10).
 **Great** = best move, and every alternative was ≥20 points worse (excluding simple recaptures).
-**Brilliant** = best move that leaves material en prise (a sacrifice) and keeps a good position.
+**Brilliant** = a Best or Excellent move (loss ≤2) that sacrifices material and keeps a good position. A sacrifice
+either puts new material en prise or leaves an already attacked piece hanging instead of saving it (e.g. ignoring
+...h6 against a bishop on g5).
 These are approximations; chess.com does not publish its exact rules.
 
 **Explain button:** for Inaccuracy/Mistake/Miss/Blunder, `analyze.py` writes plain-language reasons
