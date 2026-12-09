@@ -24,7 +24,14 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python analyze.py games/mygame.pgn --depth 18
 ```
 
-This prints a move-by-move table and writes `games/mygame_review.html`. Open it in a browser and use
+Or skip copying the PGN and fetch your latest chess.com game(s) directly (public API, no login):
+
+```bash
+.venv/bin/python analyze.py --fetch your_username --depth 18 --count 3
+```
+
+This prints a move-by-move table and writes `games/mygame_review.html`. `index.html` in the repo root lists all
+your reviewed games, newest first, with links to each review. Open it in a browser and use
 ← → (or the buttons) to step through the game; F flips the board.
 
 ## Credits

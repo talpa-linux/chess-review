@@ -2,10 +2,15 @@
 """Analyze a chess game (PGN) with Stockfish and classify every move.
 
 Usage:  python analyze.py games/game.pgn [--depth 20] [--black]
+        python analyze.py --fetch USERNAME [--count 3]         # latest chess.com games
         python analyze.py --rerender games/game_review.json   # rebuild page only
+        python analyze.py --index                              # rebuild index.html only
 """
-import argparse, base64, io, json, math, os, shutil, sys
+import argparse, base64, glob, html, io, json, math, os, re, shutil, sys, urllib.request
 import chess, chess.engine, chess.pgn
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GAMES = os.path.join(HERE, "games")
 
 VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0}
 
@@ -336,6 +341,125 @@ def write_review(data, out):
     tpl = tpl.replace("/*PIECES*/null", json.dumps(pieces))
     with open(out, "w", encoding="utf-8") as f:
         f.write(tpl.replace("/*GAME_DATA*/null", json.dumps(data).replace("</", "<\\/")))
+    write_index()
+
+
+def write_index():
+    """Write index.html (repo root): every review in games/, newest first."""
+    rows = []
+    for jpath in glob.glob(os.path.join(GAMES, "*_review.json")):
+        if os.path.basename(jpath) == "sample_review.json":
+            continue
+        try:
+            d = json.load(open(jpath))
+        except (OSError, ValueError):
+            continue
+        me = 1 if d.get("flip") else 0
+        names, elos = (d["white"], d["black"]), (d.get("whiteElo", ""), d.get("blackElo", ""))
+        res = d.get("result", "")
+        outcome = ("Draw" if res == "1/2-1/2" else "Win" if res == ("0-1" if me else "1-0")
+                   else "Loss" if res in ("1-0", "0-1") else "?")
+        counts = (d.get("counts") or [{}, {}])[me]
+        acc = (d.get("accuracy") or [None, None])[me]
+        # When the game was played: the PGN's UTC headers (older JSON files have no time),
+        # else the date in the file name.
+        date, time = d.get("date", ""), d.get("time", "")
+        pgn = jpath[:-len("_review.json")] + ".pgn"
+        if os.path.exists(pgn):
+            ph = chess.pgn.read_headers(open(pgn, encoding="utf-8")) or {}
+            date, time = ph.get("UTCDate", ph.get("Date", date)), ph.get("UTCTime", time)
+        if not re.fullmatch(r"\d{4}\.\d\d\.\d\d", date):
+            m = re.match(r"(\d{4})-(\d\d)-(\d\d)", os.path.basename(jpath))
+            date = ".".join(m.groups()) if m else ""
+        rows.append({
+            "sort": (date, time, os.path.basename(jpath)),
+            "href": "games/" + os.path.basename(jpath)[:-5] + ".html",
+            "date": date.replace(".", "-"), "opp": names[1 - me], "oppElo": elos[1 - me],
+            "colour": "Black" if me else "White", "outcome": outcome,
+            "acc": "" if acc is None else f"{acc:.1f}", "term": d.get("termination", ""),
+            "marks": " ".join(f'<span class="tag {k}">{counts[k]} {k}</span>'
+                              for k in ("Brilliant", "Great", "Blunder", "Mistake", "Miss") if counts.get(k)),
+        })
+    rows.sort(key=lambda r: r["sort"], reverse=True)
+    e = html.escape
+    body = "\n".join(
+        f'<a class="row" href="{e(r["href"])}"><span class="res {r["outcome"]}">{r["outcome"]}</span>'
+        f'<span class="who">vs <b>{e(r["opp"])}</b> <i>({e(r["oppElo"])})</i><small>{e(r["date"])} · '
+        f'{r["colour"]} · {e(r["term"])}</small></span><span class="marks">{r["marks"]}</span>'
+        f'<span class="acc">{r["acc"]}</span></a>' for r in rows) or "<p>No reviews yet.</p>"
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>My games</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body {{ margin: 0; background: #1f1e1c; color: #ecebe7; font: 15px/1.4 system-ui, sans-serif; }}
+.wrap {{ max-width: 860px; margin: 0 auto; padding: 24px 16px; }}
+h1 {{ font-size: 20px; margin: 0 0 4px; }} .sub {{ color: #a29e95; margin: 0 0 18px; font-size: 13px; }}
+.row {{ display: flex; align-items: center; gap: 14px; padding: 12px 14px; margin-bottom: 8px; background: #2a2926;
+  border-radius: 8px; color: inherit; text-decoration: none; }}
+.row:hover {{ background: #34322e; }} .row:first-of-type {{ outline: 1px solid #45423c; }}
+.res {{ width: 44px; text-align: center; font-weight: 700; font-size: 13px; padding: 3px 0; border-radius: 4px; }}
+.Win {{ background: #7fb24a; color: #1f1e1c; }} .Loss {{ background: #e5432f; }} .Draw, .\\? {{ background: #45423c; }}
+.who {{ flex: 1; min-width: 0; }} .who i {{ color: #a29e95; font-style: normal; }}
+.who small {{ display: block; color: #a29e95; font-size: 12px; }}
+.marks {{ display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }}
+.tag {{ font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #34322e; white-space: nowrap; }}
+.tag.Brilliant {{ color: #22bfa6; }} .tag.Great {{ color: #6f9cc9; }} .tag.Blunder {{ color: #e5432f; }}
+.tag.Mistake {{ color: #f59a45; }} .tag.Miss {{ color: #f0705a; }}
+.acc {{ width: 52px; text-align: right; font-weight: 700; }}
+.acc::after {{ content: "%"; color: #a29e95; font-weight: 400; font-size: 12px; }} .acc:empty::after {{ content: ""; }}
+</style></head><body><div class="wrap">
+<h1>My games</h1><p class="sub">Newest first. Your accuracy on the right. Click a game to open its review.</p>
+{body}
+</div></body></html>
+"""
+    with open(os.path.join(HERE, "index.html"), "w", encoding="utf-8") as f:
+        f.write(page)
+
+
+def game_id(text):
+    """chess.com game number from a PGN's Link header (pasted or fetched)."""
+    m = re.search(r'\[Link "[^"]*?/(\d{6,})', text)
+    return m.group(1) if m else None
+
+
+def fetch_games(user, count):
+    """Download the user's latest `count` standard chess.com games that aren't in games/ yet.
+    Returns [(pgn_path, user_is_black), ...], oldest first."""
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "chess-review/1.0 (personal game analysis script)"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    archives = get(f"https://api.chess.com/pub/player/{user.lower()}/games/archives")["archives"]
+    recent = []
+    for url in reversed(archives):  # newest month first
+        games = [g for g in get(url)["games"] if g.get("rules") == "chess" and g.get("pgn")]
+        recent = sorted(games, key=lambda g: g["end_time"]) + recent
+        if len(recent) >= count:
+            break
+    recent = recent[-count:]
+
+    known = set()
+    for p in glob.glob(os.path.join(GAMES, "*.pgn")):
+        gid = game_id(open(p, encoding="utf-8").read())
+        if gid:
+            known.add(gid)
+    new = []
+    for g in recent:
+        if game_id(g["pgn"]) in known:
+            print(f"Already reviewed: {g['url']}")
+            continue
+        black = g["black"]["username"].lower() == user.lower()
+        opp = re.sub(r"[^A-Za-z0-9_-]", "", g["white" if black else "black"]["username"])
+        date = re.search(r'\[Date "([\d.]+)"', g["pgn"]).group(1).replace(".", "-")
+        path, n = os.path.join(GAMES, f"{date}-vs-{opp}.pgn"), 2
+        while os.path.exists(path):
+            path, n = os.path.join(GAMES, f"{date}-vs-{opp}-{n}.pgn"), n + 1
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(g["pgn"].rstrip() + "\n")
+        print(f"Saved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'})")
+        new.append((path, black))
+    return new
 
 
 def main():
@@ -346,7 +470,22 @@ def main():
     ap.add_argument("--black", action="store_true", help="show the board from Black's side")
     ap.add_argument("--engine", help="path to the Stockfish binary (default: $STOCKFISH or stockfish on PATH)")
     ap.add_argument("--rerender", metavar="JSON", help="rebuild a review page from saved JSON (no engine run)")
+    ap.add_argument("--fetch", metavar="USERNAME",
+                    help="download and review USERNAME's latest chess.com games (skips ones already in games/)")
+    ap.add_argument("--count", type=int, default=1, help="with --fetch: how many recent games to check (default 1)")
+    ap.add_argument("--index", action="store_true", help="only rebuild index.html (the list of all reviews)")
     args = ap.parse_args()
+    if args.index:
+        write_index()
+        print("Index: index.html"); return
+    if args.fetch:
+        new = fetch_games(args.fetch, args.count)
+        if not new:
+            print("No new games to review.")
+        for path, black in new:
+            print()
+            analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine))
+        return
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
         data = json.load(open(args.rerender))
@@ -354,7 +493,10 @@ def main():
             print("Added move explanations to the saved analysis.")
         write_review(data, out)
         print(f"Review page: {out}"); return
+    analyze_game(args)
 
+
+def analyze_game(args):
     text = open(args.pgn, encoding="utf-8").read() if args.pgn else sys.stdin.read()
     game = chess.pgn.read_game(io.StringIO(text))
     if game is None or not list(game.mainline_moves()):
@@ -463,7 +605,7 @@ def main():
             "white": h.get("White", "White"), "black": h.get("Black", "Black"),
             "whiteElo": h.get("WhiteElo", ""), "blackElo": h.get("BlackElo", ""),
             "result": h.get("Result", ""), "termination": h.get("Termination", ""),
-            "date": h.get("Date", ""), "depth": args.depth, "flip": args.black,
+            "date": h.get("Date", ""), "time": h.get("UTCTime", ""), "depth": args.depth, "flip": args.black,
             "startFen": game.board().fen(), "moves": records,
             "accuracy": [round(sum(acc[c]) / max(1, len(acc[c])), 1) for c in (chess.WHITE, chess.BLACK)],
             "counts": [counts[chess.WHITE], counts[chess.BLACK]],

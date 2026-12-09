@@ -20,7 +20,25 @@ graphical review page (wood board, move animations, move classifications, eval g
 3. **Smoke test:** `.venv/bin/python analyze.py games/sample.pgn --depth 14`
    It should print a move table (16. Qb8+ marked "Brilliant") and write `games/sample_review.html`.
 
-## Reviewing a game (every time the user pastes a PGN)
+## Reviewing the latest chess.com game (no pasting needed)
+
+When the user asks to review their latest game(s) and you know their chess.com username:
+```bash
+.venv/bin/python analyze.py --fetch <username> --depth 18 [--count 3]
+```
+This downloads their most recent standard games from the public chess.com API (no login), skips games already
+in `games/` (matched by chess.com game number), saves each as `games/<date>-vs-<opponent>.pgn`, works out
+`--black` from the username and runs the analysis. `--count N` checks the last N games (default 1). It prints
+"No new games to review." when there is nothing new. Then open the page and explain as in steps 4-5 below.
+
+## The index page
+
+Every analysis (and `--rerender`) also rewrites `index.html` in the repo root (git-ignored): all reviewed games,
+newest first, with result, the user's accuracy and Brilliant/Blunder counts. Each review page has an
+"← All games" link back to it. With the folder served on port 8765 it is simply `http://localhost:8765/`,
+one bookmark for every game. `--index` rebuilds it alone.
+
+## Reviewing a pasted game (every time the user pastes a PGN)
 
 1. Save the PGN exactly as pasted to `games/<short-name>.pgn` (e.g. `games/2026-11-21-vs-opponent.pgn`).
 2. Ask yourself which side the user played (match their username to the `[White]`/`[Black]` headers, or ask
