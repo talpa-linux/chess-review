@@ -38,6 +38,26 @@ newest first, with result, the user's accuracy and Brilliant/Blunder counts. Eac
 "← All games" link back to it. With the folder served on port 8765 it is simply `http://localhost:8765/`,
 one bookmark for every game. `--index` rebuilds it alone.
 
+## The local app (works without Claude Code)
+
+`server.py` serves this folder on `http://localhost:8765/` and adds a small JSON API (legal moves, playing a
+move, Stockfish eval of any position, background chess.com check). Run it with
+`.venv/bin/python server.py --user <chess.com username>` (or set it up as a login service, e.g. a systemd
+user unit, so it is always on). With it running:
+- Opening the index page checks chess.com for new games (last 5, at most every 2 minutes; the
+  "Check for new games" button forces it) and reviews them in the background with
+  `analyze.py --fetch ... --comment`. The page reloads when they're done.
+- On a review page you can click or drag pieces (either side) to try other moves. The eval bar,
+  best-move arrow and engine line update live; ← takes a move back, Esc returns to the game.
+  Opened as a plain file (no server), the pages still work but pieces can't be moved.
+
+## Coach's notes on the page (`--comment`)
+
+`--comment` (on an analysis, `--fetch` or `--rerender`) asks the Claude CLI (`claude -p`, Sonnet, no tools,
+structured JSON output) for 0-3 short beginner-friendly comments on the key moves, based only on the
+engine table. They're stored as `commentary` in the JSON and shown under the board. If the CLI is missing
+or fails, the page just has no notes. With `--rerender`, it only adds notes when the JSON has none yet.
+
 ## Reviewing a pasted game (every time the user pastes a PGN)
 
 1. Save the PGN exactly as pasted to `games/<short-name>.pgn` (e.g. `games/2026-11-21-vs-opponent.pgn`).
@@ -83,5 +103,6 @@ explanations for older JSON files (a short Stockfish run on the bad moves only).
   `--rerender games/x_review.json` rebuilds a page from saved data without re-running the engine
   (use this after changing `review_template.html`).
 - `review_template.html`: the review page; game data and piece images are injected by `analyze.py`.
+- `server.py`: the local app (file server + move/eval/fetch API), see above.
 - `pieces/staunty/`: piece artwork (CC BY-NC-SA 4.0, see the LICENSE.md there).
 - `games/`: the user's games and generated reviews (git-ignored except the sample).

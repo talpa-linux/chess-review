@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Local chess review app: serves the review pages and adds a small API for them.
+
+    .venv/bin/python server.py --user <chess.com username> [--port 8765]
+
+Open http://localhost:8765/ : the list of reviewed games. Opening it checks chess.com for new games and
+analyses them in the background (Stockfish + optional Claude CLI commentary). On a review page you can move
+the pieces to try other moves; this server checks the moves and evaluates the positions with Stockfish.
+
+API (all JSON):
+  GET  /api/legal?fen=...          legal moves in the position (UCI)
+  GET  /api/move?fen=...&uci=...   play a move: new FEN, SAN, check (pawns promote to a queen)
+  GET  /api/eval?fen=...           Stockfish evaluation: eval text, White win %, best move and line
+  POST /api/check[?force=1]        look for new chess.com games and review them (background job)
+  GET  /api/status                 state of that job
+"""
+import argparse, http.server, json, os, shutil, subprocess, sys, threading, time, urllib.parse
+import chess, chess.engine
+
+import analyze
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class App:
+    def __init__(self, args):
+        self.args = args
+        self.engine_lock = threading.Lock()
+        self.engine = None
+        self.cache = {}
+        self.job_lock = threading.Lock()
+        self.job = {"running": False, "message": "", "new": 0, "finished": 0, "last_check": 0, "error": ""}
+
+    # --- engine -------------------------------------------------------------------------------------------
+    def evaluate(self, fen):
+        board = chess.Board(fen)
+        if board.is_game_over():
+            res = board.result()
+            reason = ("Checkmate" if board.is_checkmate() else "Stalemate" if board.is_stalemate() else "Draw")
+            return {"eval": {"1-0": "1-0", "0-1": "0-1"}.get(res, "½-½"), "over": reason,
+                    "wp": {"1-0": 100, "0-1": 0}.get(res, 50), "best_uci": "", "best_san": "", "line": ""}
+        if fen in self.cache:
+            return self.cache[fen]
+        with self.engine_lock:
+            if self.engine is None:
+                self.engine = chess.engine.SimpleEngine.popen_uci(analyze.engine_path(self.args))
+                self.engine.configure({"Threads": max(1, (os.cpu_count() or 2) // 2), "Hash": 256})
+            try:
+                info = self.engine.analyse(board, chess.engine.Limit(depth=self.args.eval_depth, time=3))
+            except chess.engine.EngineError:
+                self.engine = None
+                raise
+        pv = info.get("pv") or []
+        out = {"eval": analyze.fmt_score(info["score"]), "wp": round(analyze.win_pct(info["score"], chess.WHITE), 1),
+               "best_uci": pv[0].uci() if pv else "", "best_san": board.san(pv[0]) if pv else "",
+               "line": board.variation_san(pv[:8]) if pv else "", "over": ""}
+        if len(self.cache) > 5000:
+            self.cache.clear()
+        self.cache[fen] = out
+        return out
+
+    # --- background chess.com check --------------------------------------------------------------------------
+    def start_check(self, force):
+        with self.job_lock:
+            if not self.args.user:
+                return {"started": False, "reason": "no chess.com username configured (server.py --user NAME)"}
+            if self.job["running"]:
+                return {"started": False, "reason": "already running"}
+            if not force and time.time() - self.job["last_check"] < self.args.min_interval:
+                return {"started": False, "reason": "checked recently"}
+            self.job.update(running=True, message="Checking chess.com for new games…", new=0, finished=0,
+                            error="", last_check=time.time())
+        threading.Thread(target=self._run_check, daemon=True).start()
+        return {"started": True}
+
+    def _run_check(self):
+        cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--fetch", self.args.user,
+               "--count", str(self.args.count), "--depth", str(self.args.depth)]
+        if not self.args.no_comment:
+            cmd.append("--comment")
+        try:
+            p = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            current = ""
+            for line in p.stdout:
+                line = line.strip()
+                if line.startswith("Saved "):
+                    self.job["new"] += 1
+                elif line.startswith("# ") and " vs " in line:
+                    current = line[2:].split("  result")[0]
+                    self.job["message"] = f"Analysing {current} (about 1-3 minutes)…"
+                elif line.startswith("Commentary"):
+                    pass
+                elif line.startswith("Review page:"):
+                    self.job["finished"] += 1
+                    if self.job["finished"] < self.job["new"]:
+                        self.job["message"] = "Analysing the next game…"
+            p.wait()
+            if p.returncode:
+                self.job["error"] = "The game check failed; see the server log."
+            n = self.job["finished"]
+            self.job["message"] = (f"Reviewed {n} new game{'s' if n != 1 else ''}." if n else "No new games.")
+        except Exception as e:  # keep the server alive whatever happens
+            self.job.update(error=str(e), message="")
+        finally:
+            self.job["running"] = False
+            self.job["last_check"] = time.time()
+
+
+def make_handler(app):
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=HERE, **kw)
+
+        def log_message(self, fmt, *a):  # quiet: only log errors
+            if not (len(a) > 1 and str(a[1]).startswith(("2", "3"))):
+                super().log_message(fmt, *a)
+
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def send_json(self, obj, code=200):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            if not url.path.startswith("/api/"):
+                return super().do_GET()
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            try:
+                if url.path == "/api/status":
+                    return self.send_json(dict(app.job, user=bool(app.args.user)))
+                board = chess.Board(q["fen"])
+                if url.path == "/api/legal":
+                    return self.send_json({"moves": [m.uci() for m in board.legal_moves]})
+                if url.path == "/api/move":
+                    move = chess.Move.from_uci(q["uci"])
+                    if move not in board.legal_moves and chess.Move.from_uci(q["uci"] + "q") in board.legal_moves:
+                        move = chess.Move.from_uci(q["uci"] + "q")
+                    if move not in board.legal_moves:
+                        return self.send_json({"error": "illegal move"}, 400)
+                    san = board.san(move)
+                    board.push(move)
+                    return self.send_json({"uci": move.uci(), "san": san, "fen": board.fen(),
+                                           "check": board.is_check()})
+                if url.path == "/api/eval":
+                    return self.send_json(app.evaluate(board.fen()))
+            except (KeyError, ValueError) as e:
+                return self.send_json({"error": f"bad request: {e}"}, 400)
+            except Exception as e:
+                return self.send_json({"error": str(e)}, 500)
+            self.send_json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            url = urllib.parse.urlparse(self.path)
+            if url.path == "/api/check":
+                force = "force=1" in (url.query or "")
+                return self.send_json(app.start_check(force))
+            self.send_json({"error": "not found"}, 404)
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--user", default=os.environ.get("CHESS_USER", ""), help="chess.com username (or $CHESS_USER)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--depth", type=int, default=18, help="Stockfish depth for full game reviews (default 18)")
+    ap.add_argument("--eval-depth", type=int, default=20, help="max depth for live evals (also capped at 3 s)")
+    ap.add_argument("--count", type=int, default=5, help="how many recent chess.com games to check (default 5)")
+    ap.add_argument("--min-interval", type=int, default=120,
+                    help="seconds between automatic checks when pages are reloaded (default 120)")
+    ap.add_argument("--no-comment", action="store_true", help="don't ask the Claude CLI for page commentary")
+    ap.add_argument("--engine", help="path to the Stockfish binary")
+    args = ap.parse_args()
+    if not shutil.which(analyze.engine_path(args)) and not os.path.exists(analyze.engine_path(args)):
+        sys.exit(f"Stockfish not found at {analyze.engine_path(args)}; pass --engine.")
+    analyze.write_index()
+    app = App(args)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(app))
+    print(f"Chess review on http://localhost:{args.port}/" + (f"  (chess.com user: {args.user})" if args.user else ""))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if app.engine:
+            app.engine.quit()
+
+
+if __name__ == "__main__":
+    main()

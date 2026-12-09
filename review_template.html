@@ -105,6 +105,23 @@ svg.arrows { position: absolute; inset: 0; width: 100%; height: 100%; animation:
 .mv.cur { background: #4a5b77; }
 .mv .dot { width: 15px; height: 15px; font-size: 8px; }
 .hint { color: var(--muted); font-size: 12px; text-align: center; }
+
+/* trying your own moves */
+.board.live { cursor: pointer; }
+.sq .sel { position: absolute; inset: 0; background: rgba(255, 236, 90, .45); }
+.sq .tgt { position: absolute; left: 50%; top: 50%; width: 30%; height: 30%; transform: translate(-50%, -50%);
+  border-radius: 50%; background: rgba(20, 30, 20, .28); }
+.sq .tgt.cap { width: 92%; height: 92%; background: none; border: .9cqw solid rgba(20, 30, 20, .28); }
+.pc.drag { transition: none; z-index: 5; filter: drop-shadow(0 1.2cqw .9cqw rgba(0,0,0,.45)); }
+.var .vline { font-weight: 600; margin-top: 8px; color: var(--text); word-break: break-word; }
+.var .vline .base { color: var(--muted); font-weight: 400; }
+.var .back2 { margin-left: auto; }
+.notes { margin-top: 14px; }
+.notes .note { display: flex; gap: 10px; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
+.notes .note + .note { border-top: 1px solid var(--line); }
+.notes .note:hover, .notes .note.cur { background: var(--panel2); }
+.notes .note b { white-space: nowrap; }
+.notes .note p { margin: 2px 0 0; font-size: 14px; color: var(--text); }
 </style>
 </head>
 <body>
@@ -117,6 +134,7 @@ svg.arrows { position: absolute; inset: 0; width: 100%; height: 100%; animation:
     </div>
     <div class="player" id="botPlayer"></div>
     <div class="graph"><div class="gbox" id="graph"><svg id="gArea" preserveAspectRatio="none"></svg><svg id="gTop"></svg></div></div>
+    <div class="card notes" id="notes" hidden></div>
   </main>
   <aside class="side">
     <div class="card">
@@ -220,44 +238,63 @@ function castleRook(m) {         // extra rook move for castling, as [from,to] o
   return t[0] === "g" ? ["h" + rank, "f" + rank] : ["a" + rank, "d" + rank];
 }
 
-function drawBoard(prev) {
-  const m = ply > 0 ? G.moves[ply - 1] : null;
-  const fen = m ? m.fen : G.startFen, pos = parseFen(fen), toMove = fen.split(" ")[1];
-  const from = m && m.uci.slice(0, 2), to = m && m.uci.slice(2, 4);
+// ---- what is on the board: a game position, or a line you are trying out ----------------------------
+// V = null while following the game; otherwise {base: ply it branched from, moves: [{uci,san,fen,check}]}
+let V = null;
+const API = location.protocol.startsWith("http");
+const evalCache = {}, legalCache = {};
+let sel = null, drag = null;
 
-  // squares: highlights + coordinates
+const baseFen = p => p > 0 ? G.moves[p - 1].fen : G.startFen;
+function view() {           // current position + the move that led to it (with label for game moves)
+  if (V && V.moves.length) { const m = V.moves[V.moves.length - 1]; return {fen: m.fen, last: m, label: null}; }
+  const m = ply > 0 ? G.moves[ply - 1] : null;
+  return {fen: baseFen(ply), last: m, label: m && m.label};
+}
+
+function stepAnims(prev) {     // pieces to slide when stepping one game move forward or back
+  const anims = [];
+  if (prev === ply - 1 && ply > 0) {
+    const m = G.moves[ply - 1]; anims.push([m.uci.slice(0, 2), m.uci.slice(2, 4)]);
+    const cr = castleRook(m); if (cr) anims.push(cr);
+  } else if (prev === ply + 1) {
+    const pm = G.moves[prev - 1]; anims.push([pm.uci.slice(2, 4), pm.uci.slice(0, 2)]);
+    const cr = castleRook(pm); if (cr) anims.push([cr[1], cr[0]]);
+  }
+  return anims;
+}
+
+function drawSquares() {
+  const {fen, last, label} = view();
+  const from = last && last.uci.slice(0, 2), to = last && last.uci.slice(2, 4);
+  const lm = legalCache[fen], targets = new Set();
+  if (sel && Array.isArray(lm)) lm.forEach(u => { if (u.startsWith(sel)) targets.add(u.slice(2, 4)); });
+  const pos = parseFen(fen);
   let sq = "";
   for (let row = 0; row < 8; row++) for (let c = 0; c < 8; c++) {
     const f = flip ? 7 - c : c, r = flip ? row + 1 : 8 - row, name = sqName(f, r);
     sq += `<div class="sq ${(f + r) % 2 ? "l" : "d"}">`;
-    if (m && (name === from || name === to))
-      sq += `<div class="hl${name === to ? " to" : ""}" style="background:${col(m.label)}"></div>`;
+    if (last && (name === from || name === to))
+      sq += `<div class="hl${name === to ? " to" : ""}" style="background:${label ? col(label) : "#d9c24a"}"></div>`;
+    if (name === sel) sq += `<div class="sel"></div>`;
+    if (targets.has(name)) sq += `<div class="tgt${pos[name] ? " cap" : ""}"></div>`;
     if (c === 0) sq += `<span class="coord rank">${r}</span>`;
     if (row === 7) sq += `<span class="coord file">${"abcdefgh"[f]}</span>`;
     sq += `</div>`;
   }
   document.getElementById("sqlayer").innerHTML = sq;
+}
 
-  // pieces
+function drawPieces(anims = []) {
+  const {fen, last} = view(), pos = parseFen(fen), toMove = fen.split(" ")[1];
   let pcs = "";
   for (const [name, p] of Object.entries(pos)) {
     const key = (p === p.toUpperCase() ? "w" : "b") + p.toUpperCase();
-    const inCheck = m && m.check && p.toLowerCase() === "k" && (p === "K") === (toMove === "w");
+    const inCheck = last && last.check && p.toLowerCase() === "k" && (p === "K") === (toMove === "w");
     pcs += `<img class="pc${inCheck ? " incheck" : ""}" data-sq="${name}" src="${PIECES[key]}" draggable="false" alt="" style="transform:${xform(name)}">`;
   }
   const layer = document.getElementById("pclayer");
   layer.innerHTML = pcs;
-
-  // slide the moved piece(s) when stepping one move forward or back
-  let anims = [];
-  if (prev === ply - 1 && m) {
-    anims.push([from, to]);
-    const cr = castleRook(m); if (cr) anims.push(cr);
-  } else if (prev === ply + 1) {
-    const pm = G.moves[prev - 1], f = pm.uci.slice(0, 2), t = pm.uci.slice(2, 4);
-    anims.push([t, f]);
-    const cr = castleRook(pm); if (cr) anims.push([cr[1], cr[0]]);
-  }
   const els = anims.map(([src, dst]) => {
     const el = layer.querySelector(`[data-sq="${dst}"]`);
     if (el) { el.style.transition = "none"; el.style.transform = xform(src); el.style.zIndex = 2; }
@@ -267,34 +304,47 @@ function drawBoard(prev) {
     layer.offsetWidth;   // commit start positions before transitioning
     els.forEach(([el, dst]) => { if (el) { el.style.transition = ""; el.style.transform = xform(dst); } });
   }
+}
 
-  // overlay: badge + best-move arrow
-  let ov = "";
-  if (m) {
-    const [c, r] = sqPos(to);
-    const left = Math.min((c + 1) * 12.5 - 3.6, 100 - 4.8), top = Math.max(r * 12.5 - 1.4, .3);
-    ov += `<span class="badge" style="left:${left}%;top:${top}%;background:${col(m.label)}">${SYM[m.label]}</span>`;
+const arrow = (uci, color, id) => {
+  const [c1, r1] = sqPos(uci.slice(0, 2)), [c2, r2] = sqPos(uci.slice(2, 4));
+  const x1 = c1 + .5, y1 = r1 + .5, x2 = c2 + .5, y2 = r2 + .5;
+  const len = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+  const ex = x2 - ux * .32, ey = y2 - uy * .32;
+  return `<defs><marker id="${id}" markerWidth="3" markerHeight="3" refX="1.4" refY="1.5" orient="auto">
+    <path d="M0,0 L3,1.5 L0,3 z" fill="${color}"/></marker></defs>
+    <line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width=".2" stroke-linecap="round"
+      opacity=".85" marker-end="url(#${id})"/>`;
+};
+
+function drawOverlay() {
+  let ov = "", arrows = "";
+  if (V && V.moves.length) {
+    const e = evalCache[view().fen];
+    if (e && e.best_uci) arrows += arrow(e.best_uci, "#5fbf3c", "ah");
+  } else {
+    const m = ply > 0 ? G.moves[ply - 1] : null;
+    if (m) {
+      const [c, r] = sqPos(m.uci.slice(2, 4));
+      const left = Math.min((c + 1) * 12.5 - 3.6, 100 - 4.8), top = Math.max(r * 12.5 - 1.4, .3);
+      ov += `<span class="badge" style="left:${left}%;top:${top}%;background:${col(m.label)}">${SYM[m.label]}</span>`;
+      if (m.loss > 2 && m.best_uci !== m.uci) arrows += arrow(m.best_uci, "#5fbf3c", "ah");
+      if (explaining(m) && m.reply_uci) arrows += arrow(m.reply_uci, "#e5432f", "ahr");
+    }
   }
-  const arrow = (uci, color, id) => {
-    const [c1, r1] = sqPos(uci.slice(0, 2)), [c2, r2] = sqPos(uci.slice(2, 4));
-    const x1 = c1 + .5, y1 = r1 + .5, x2 = c2 + .5, y2 = r2 + .5;
-    const len = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / len, uy = (y2 - y1) / len;
-    const ex = x2 - ux * .32, ey = y2 - uy * .32;
-    return `<defs><marker id="${id}" markerWidth="3" markerHeight="3" refX="1.4" refY="1.5" orient="auto">
-      <path d="M0,0 L3,1.5 L0,3 z" fill="${color}"/></marker></defs>
-      <line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width=".2" stroke-linecap="round"
-        opacity=".85" marker-end="url(#${id})"/>`;
-  };
-  let arrows = "";
-  if (m && m.loss > 2 && m.best_uci !== m.uci) arrows += arrow(m.best_uci, "#5fbf3c", "ah");
-  if (m && explaining(m) && m.reply_uci) arrows += arrow(m.reply_uci, "#e5432f", "ahr");
   if (arrows) ov += `<svg class="arrows" viewBox="0 0 8 8">${arrows}</svg>`;
   document.getElementById("overlay").innerHTML = ov;
 }
 
+function drawBoard(anims) { drawSquares(); drawPieces(anims); drawOverlay(); }
+
 function drawEval() {
-  const m = ply > 0 ? G.moves[ply - 1] : null;
-  const wp = m ? m.wp : 50, ev = m ? m.eval : "0.00";
+  let wp = 50, ev = "0.00";
+  if (V && V.moves.length) {
+    const e = evalCache[view().fen];
+    if (e) { wp = e.wp; ev = e.eval; }
+    else { wp = parseFloat(document.getElementById("evalWhite").style.height) || 50; ev = "…"; }
+  } else if (ply > 0) { wp = G.moves[ply - 1].wp; ev = G.moves[ply - 1].eval; }
   document.getElementById("evalWhite").style.height = wp + "%";
   const num = document.getElementById("evalNum");
   num.textContent = ev.replace("+", "");
@@ -329,14 +379,38 @@ const canExplain = m => !!(m && m.explain && m.explain.length);
 const explaining = m => explainOpen && canExplain(m);
 const bold = t => t.replace(/(\S+) \(/g, "<b>$1</b> (");
 
+function moveNo(fen, i) {          // "12." / "12..." for the i-th move of a line starting at fen
+  const [, side, , , , full] = fen.split(" ");
+  const half = (side === "b" ? 1 : 0) + i, n = +full + Math.floor(half / 2);
+  return half % 2 ? `${n}...` : `${n}.`;
+}
+
+function drawVariation(el) {
+  const start = baseFen(V.base), e = evalCache[view().fen];
+  const line = V.moves.map((m, i) => (i === 0 || (i % 2 === 0) === (start.split(" ")[1] === "w")
+    ? moveNo(start, i) : "") + m.san).join(" ");
+  const game = V.base < N ? G.moves[V.base] : null;
+  let body = `<p class="vline"><span class="base">Your line:</span> ${line}</p>`;
+  if (!e) body += `<p>Stockfish is thinking…</p>`;
+  else if (e.over) body += `<p><b style="color:var(--text)">${e.over}.</b></p>`;
+  else body += `<p>Best next: <b style="color:var(--text)">${e.best_san}</b> (green arrow)</p>
+                <p class="line">${e.line}</p>`;
+  if (game) body += `<p>In the game: ${moveNo(start, 0)}${game.san} (${game.eval}).</p>`;
+  el.innerHTML = `<div class="headline"><span>Trying a move</span><span class="ev">${e ? e.eval : "…"}</span>
+    <button class="xbtn back2" id="bBack">Back to game</button></div>${body}`;
+  document.getElementById("bBack").onclick = () => { V = null; sel = null; render(); };
+}
+
 function drawComment() {
   const el = document.getElementById("comment");
   el.classList.toggle("open", ply > 0 && explaining(G.moves[ply - 1]));
   el.scrollTop = 0;
+  el.classList.toggle("var", !!V);
+  if (V) { el.classList.remove("open"); return drawVariation(el); }
   if (ply === 0) {
     el.innerHTML = `<div class="headline">Starting position</div>
       <p>${G.white} vs ${G.black} · ${G.result} ${G.termination ? "· " + G.termination : ""}</p>
-      <p>Use ← → to step through moves, or jump straight to the key moments.</p>`;
+      <p>Use ← → to step through moves, or jump straight to the key moments.${API ? " Drag a piece to try your own moves." : ""}</p>`;
     return;
   }
   const m = G.moves[ply - 1], no = Math.ceil(ply / 2) + (ply % 2 ? ". " : "... ");
@@ -387,17 +461,129 @@ function drawGraph() {
   document.getElementById("gTop").innerHTML = top;
 }
 
-function toggleExplain() { explainOpen = !explainOpen; drawBoard(); drawComment(); }
-function go(p) { const prev = ply; ply = Math.max(0, Math.min(N, p)); render(prev); }
-function render(prev) { drawBoard(prev); drawEval(); drawPlayers(); drawComment(); drawMoves(); drawGraph(); }
+function toggleExplain() { explainOpen = !explainOpen; drawOverlay(); drawComment(); }
+function go(p) { const prev = ply; V = null; sel = null; ply = Math.max(0, Math.min(N, p)); render(stepAnims(prev)); }
+function render(anims) { drawBoard(anims); drawEval(); drawPlayers(); drawComment(); drawMoves(); drawGraph(); drawNotes(); }
 function keyJump(dir) {
-  for (let p = ply + dir; p >= 1 && p <= N; p += dir)
+  const from = V ? V.base : ply;
+  for (let p = from + dir; p >= 1 && p <= N; p += dir)
     if (KEY.has(G.moves[p - 1].label) && G.moves[p - 1].label !== "Great") return go(p);
 }
 
+// ---- moving pieces (needs server.py: it checks moves and runs Stockfish) ------------------------------
+async function api(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  return r.json();
+}
+function loadLegal(fen) {
+  if (!legalCache[fen]) {
+    legalCache[fen] = api(`/api/legal?fen=${encodeURIComponent(fen)}`)
+      .then(d => { legalCache[fen] = d.moves; if (view().fen === fen) drawSquares(); return d.moves; })
+      .catch(() => { delete legalCache[fen]; return []; });
+  }
+  return Promise.resolve(legalCache[fen]);
+}
+function loadEval(fen) {
+  if (evalCache[fen]) return;
+  api(`/api/eval?fen=${encodeURIComponent(fen)}`).then(d => {
+    evalCache[fen] = d;
+    if (view().fen === fen) { drawOverlay(); drawEval(); drawComment(); }
+  }).catch(() => {});
+}
+
+function sqAt(e) {
+  const r = document.getElementById("board").getBoundingClientRect();
+  const c = Math.floor((e.clientX - r.left) / r.width * 8), row = Math.floor((e.clientY - r.top) / r.height * 8);
+  if (c < 0 || c > 7 || row < 0 || row > 7) return null;
+  return sqName(flip ? 7 - c : c, flip ? row + 1 : 8 - row);
+}
+const ownPiece = (fen, sq) => {
+  const p = parseFen(fen)[sq];
+  return p && (p === p.toUpperCase()) === (fen.split(" ")[1] === "w");
+};
+
+async function tryMove(from, to, animate) {
+  const fen = view().fen, legal = await loadLegal(fen);
+  const uci = (legal || []).find(u => u.slice(0, 4) === from + to);
+  sel = null;
+  if (!uci) return render();
+  const choice = uci.length === 5 ? from + to + "q" : uci;   // promote to a queen
+  if (!V && ply < N && G.moves[ply].uci === choice) return go(ply + 1);   // the game move: just follow the game
+  let mv;
+  try { mv = await api(`/api/move?fen=${encodeURIComponent(fen)}&uci=${choice}`); }
+  catch { return render(); }
+  if (!V) V = {base: ply, moves: []};
+  V.moves.push(mv);
+  explainOpen = false;
+  const anims = [];
+  if (animate) { anims.push([from, to]); const cr = castleRook(mv); if (cr) anims.push(cr); }
+  render(anims);
+  loadEval(mv.fen);
+}
+
+function undoTry() {
+  if (!V) return false;
+  const m = V.moves.pop();
+  if (!V.moves.length) { const b = V.base; V = null; ply = b; }
+  sel = null;
+  const anims = [[m.uci.slice(2, 4), m.uci.slice(0, 2)]], cr = castleRook(m); if (cr) anims.push([cr[1], cr[0]]);
+  render(anims);
+  return true;
+}
+
+const boardEl = document.getElementById("board");
+if (API) {
+  boardEl.classList.add("live");
+  boardEl.addEventListener("pointerdown", e => {
+    const sq = sqAt(e), fen = view().fen;
+    if (!sq) return;
+    if (sel && sel !== sq && !ownPiece(fen, sq)) { tryMove(sel, sq, true); return; }
+    if (!ownPiece(fen, sq)) { sel = null; drawSquares(); return; }
+    e.preventDefault();
+    const again = sel === sq;
+    sel = sq; loadLegal(fen); drawSquares();
+    const el = document.querySelector(`#pclayer [data-sq="${sq}"]`);
+    drag = {from: sq, el, again, moved: false};
+    boardEl.setPointerCapture(e.pointerId);
+  });
+  boardEl.addEventListener("pointermove", e => {
+    if (!drag || !drag.el) return;
+    const r = boardEl.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width * 8 - .5, y = (e.clientY - r.top) / r.height * 8 - .5;
+    if (!drag.moved && Math.hypot(x - sqPos(drag.from)[0], y - sqPos(drag.from)[1]) < .25) return;
+    drag.moved = true;
+    drag.el.classList.add("drag");
+    drag.el.style.transform = `translate(${x * 100}%, ${y * 100}%)`;
+  });
+  boardEl.addEventListener("pointerup", e => {
+    if (!drag) return;
+    const d = drag, to = sqAt(e); drag = null;
+    if (d.moved && to && to !== d.from) { tryMove(d.from, to, false); return; }
+    if (d.el) { d.el.classList.remove("drag"); d.el.style.transform = xform(d.from); }
+    if (!d.moved && d.again) { sel = null; drawSquares(); }   // second click on the same piece: deselect
+  });
+  boardEl.addEventListener("pointercancel", () => { drag = null; drawPieces(); });
+}
+
+// ---- coach's notes (0-3, written by the Claude CLI when the game was analysed) -----------------------
+function drawNotes() {
+  const notes = (G.commentary || []).filter(c => c.ply >= 1 && c.ply <= N);
+  const box = document.getElementById("notes");
+  box.hidden = !notes.length;
+  if (!notes.length) return;
+  box.innerHTML = `<h2>Coach's notes</h2>` + notes.map(c => {
+    const m = G.moves[c.ply - 1], no = Math.ceil(c.ply / 2) + (c.ply % 2 ? ". " : "... ");
+    return `<div class="note${!V && ply === c.ply ? " cur" : ""}" data-p="${c.ply}">${dot(m.label)}
+      <div><b>${no}${m.san}</b><p>${esc(c.text)}</p></div></div>`;
+  }).join("");
+}
+const esc = s => s.replace(/[&<>"]/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[ch]));
+document.getElementById("notes").onclick = e => { const n = e.target.closest(".note"); if (n) go(+n.dataset.p); };
+
 document.getElementById("bFirst").onclick = () => go(0);
-document.getElementById("bPrev").onclick = () => go(ply - 1);
-document.getElementById("bNext").onclick = () => go(ply + 1);
+document.getElementById("bPrev").onclick = () => undoTry() || go(ply - 1);
+document.getElementById("bNext").onclick = () => go(V ? V.base + 1 : ply + 1);
 document.getElementById("bLast").onclick = () => go(N);
 document.getElementById("bPrevKey").onclick = () => keyJump(-1);
 document.getElementById("bNextKey").onclick = () => keyJump(1);
@@ -408,16 +594,18 @@ document.getElementById("graph").onclick = e => {
   go(Math.round((e.clientX - r.left) / r.width * N));
 };
 document.addEventListener("keydown", e => {
-  if (e.key === "ArrowLeft") go(ply - 1);
-  else if (e.key === "ArrowRight") go(ply + 1);
+  if (e.key === "ArrowLeft") undoTry() || go(ply - 1);
+  else if (e.key === "ArrowRight") go(V ? V.base + 1 : ply + 1);
+  else if (e.key === "Escape") { if (V) go(V.base); else { sel = null; drawSquares(); } }
   else if (e.key === "Home") go(0);
   else if (e.key === "End") go(N);
   else if (e.key === "f") { flip = !flip; render(); }
-  else if (e.key === "e") { if (ply && canExplain(G.moves[ply - 1])) toggleExplain(); }
+  else if (e.key === "e") { if (!V && ply && canExplain(G.moves[ply - 1])) toggleExplain(); }
   else return;
   e.preventDefault();
 });
-document.getElementById("hint").textContent = `Stockfish depth ${G.depth} · ← → step · Home/End · F flip · E explain`;
+document.getElementById("hint").textContent = `Stockfish depth ${G.depth} · ← → step · Home/End · F flip · E explain` +
+  (API ? " · drag pieces to try moves, Esc back to game" : "");
 drawWood(); drawSummary(); render();
 </script>
 </body>

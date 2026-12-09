@@ -30,9 +30,20 @@ Or skip copying the PGN and fetch your latest chess.com game(s) directly (public
 .venv/bin/python analyze.py --fetch your_username --depth 18 --count 3
 ```
 
-This prints a move-by-move table and writes `games/mygame_review.html`. `index.html` in the repo root lists all
-your reviewed games, newest first, with links to each review. Open it in a browser and use
-← → (or the buttons) to step through the game; F flips the board.
+This prints a move-by-move table and writes `games/mygame_review.html`. Open it in a browser and use
+← → (or the buttons) to step through the game; F flips the board. `index.html` in the repo root lists all
+your reviewed games, newest first, with links to each review.
+
+## The local app: no pasting, movable pieces
+
+```bash
+.venv/bin/python server.py --user your_chess_com_username
+```
+
+Open http://localhost:8765/. The page lists all your reviewed games and checks chess.com for new ones,
+reviewing them in the background. On a review page you can drag pieces to try other moves and see the
+evaluation and best line update live. If the [Claude Code](https://claude.com/claude-code) CLI is installed,
+new reviews also get up to three short coach's notes.
 
 ## Credits
 

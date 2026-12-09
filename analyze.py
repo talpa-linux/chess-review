@@ -322,6 +322,66 @@ def backfill_explanations(data, engine_path, depth=16):
     return True
 
 
+COMMENT_SCHEMA = {
+    "type": "object", "required": ["comments"],
+    "properties": {"comments": {"type": "array", "maxItems": 3, "items": {
+        "type": "object", "required": ["ply", "text"],
+        "properties": {"ply": {"type": "integer"}, "text": {"type": "string"}}}}},
+}
+
+
+def add_commentary(data, model="sonnet"):
+    """Ask the Claude CLI (`claude -p`) for 0-3 short coach comments on key moves; store them in
+    data["commentary"] as [{"ply", "text"}]. Silently skipped if the CLI is missing or fails."""
+    import subprocess, tempfile
+    exe = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+    if not os.path.exists(exe):
+        print("Commentary skipped: the `claude` command was not found.")
+        return False
+    me = "Black" if data.get("flip") else "White"
+    rows = []
+    for i, m in enumerate(data["moves"]):
+        no = f"{i // 2 + 1}{'.' if i % 2 == 0 else '...'}"
+        mover = "White" if i % 2 == 0 else "Black"
+        row = f"ply {i + 1} | {no}{m['san']} | {mover} | {m['label']} | eval {m['eval']} | loss {m['loss']}"
+        if m["loss"] > 2 and m["best_uci"] != m["uci"]:
+            row += f" | best {m['best_san']} | line {m['line']}"
+        if m.get("explain"):
+            row += " | notes: " + " ".join(m["explain"])
+        rows.append(row)
+    prompt = f"""You are a friendly chess coach writing short comments for a game review page.
+The player you are coaching played {me} in this game: {data['white']} ({data.get('whiteElo', '?')}) vs
+{data['black']} ({data.get('blackElo', '?')}), result {data.get('result', '')} ({data.get('termination', '')}).
+They are a beginner: use plain words, name pieces and squares ("your knight on d4"), avoid heavy notation.
+
+Pick the 0 to 3 moments that teach the most (turning points: blunders, missed wins, real sacrifices,
+a clever tactic by either side). Skip moments in positions that were already completely decided, and pick
+none if nothing is worth saying. For each, write 1-3 sentences addressed to the player as "you": what
+happened, the idea or tactic (fork, pin, hanging piece, back-rank mate...), and what to do instead.
+Only use facts from the table below (labels, evals, engine best moves and lines, notes); don't invent lines.
+"ply" is the number at the start of the row of the move you comment on.
+
+Eval is from White's side (+ good for White). Loss = win chance the mover gave away (percentage points).
+{chr(10).join(rows)}"""
+    cmd = [exe, "-p", "--model", model, "--tools", "", "--no-session-persistence", "--strict-mcp-config",
+           "--output-format", "json", "--json-schema", json.dumps(COMMENT_SCHEMA)]
+    try:
+        # Run outside the repo so the CLI doesn't pick up this project's CLAUDE.md files.
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300,
+                           cwd=tempfile.gettempdir())
+        out = json.loads(r.stdout)
+        comments = (out.get("structured_output") or json.loads(out.get("result") or "{}"))["comments"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
+        print(f"Commentary skipped: {e}")
+        return False
+    n = len(data["moves"])
+    data["commentary"] = sorted(({"ply": int(c["ply"]), "text": str(c["text"]).strip()}
+                                 for c in comments[:3] if 1 <= int(c["ply"]) <= n and str(c["text"]).strip()),
+                                key=lambda c: c["ply"])
+    print(f"Commentary: {len(data['commentary'])} comment(s).")
+    return True
+
+
 def engine_path(args):
     return (args.engine or os.environ.get("STOCKFISH") or shutil.which("stockfish")
             or shutil.which("stockfish.exe") or "/usr/games/stockfish")
@@ -407,10 +467,41 @@ h1 {{ font-size: 20px; margin: 0 0 4px; }} .sub {{ color: #a29e95; margin: 0 0 1
 .tag.Mistake {{ color: #f59a45; }} .tag.Miss {{ color: #f0705a; }}
 .acc {{ width: 52px; text-align: right; font-weight: 700; }}
 .acc::after {{ content: "%"; color: #a29e95; font-weight: 400; font-size: 12px; }} .acc:empty::after {{ content: ""; }}
+.top {{ display: flex; align-items: flex-start; gap: 12px; }} .top > div {{ flex: 1; }}
+#check {{ background: #34322e; color: #ecebe7; border: 1px solid #45423c; border-radius: 6px; padding: 7px 12px;
+  font: 13px system-ui, sans-serif; cursor: pointer; }} #check:hover {{ background: #3f3c37; }} #check:disabled {{ opacity: .6; }}
+#status {{ margin: -8px 0 14px; font-size: 13px; color: #a29e95; min-height: 1.4em; }}
+#status.busy::before {{ content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 8px;
+  border: 2px solid #a29e95; border-top-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; }}
+@keyframes spin {{ to {{ transform: rotate(360deg); }} }}
 </style></head><body><div class="wrap">
-<h1>My games</h1><p class="sub">Newest first. Your accuracy on the right. Click a game to open its review.</p>
+<div class="top"><div><h1>My games</h1><p class="sub">Newest first. Your accuracy on the right. Click a game to open its review.</p></div>
+<button id="check" hidden>Check for new games</button></div>
+<p id="status"></p>
 {body}
-</div></body></html>
+</div>
+<script>
+// With server.py running, opening this page looks for new chess.com games and reviews them in the background.
+const st = document.getElementById("status"), btn = document.getElementById("check");
+let wasRunning = false;
+async function poll() {{
+  let s;
+  try {{ s = await (await fetch("/api/status")).json(); }} catch {{ return; }}
+  btn.hidden = !s.user;
+  btn.disabled = s.running;
+  st.className = s.running ? "busy" : "";
+  st.textContent = s.error || s.message || "";
+  if (s.running) {{ wasRunning = true; setTimeout(poll, 2000); }}
+  else if (wasRunning && s.finished) location.reload();
+}}
+async function check(force) {{
+  try {{ await fetch("/api/check" + (force ? "?force=1" : ""), {{method: "POST"}}); }} catch {{ return; }}
+  poll();
+}}
+btn.onclick = () => check(true);
+if (location.protocol.startsWith("http")) check(false);
+</script>
+</body></html>
 """
     with open(os.path.join(HERE, "index.html"), "w", encoding="utf-8") as f:
         f.write(page)
@@ -474,6 +565,9 @@ def main():
                     help="download and review USERNAME's latest chess.com games (skips ones already in games/)")
     ap.add_argument("--count", type=int, default=1, help="with --fetch: how many recent games to check (default 1)")
     ap.add_argument("--index", action="store_true", help="only rebuild index.html (the list of all reviews)")
+    ap.add_argument("--comment", action="store_true",
+                    help="add 0-3 coach comments to the page via the Claude CLI (`claude -p`); with --rerender, "
+                         "only if the saved data has none yet")
     args = ap.parse_args()
     if args.index:
         write_index()
@@ -484,13 +578,16 @@ def main():
             print("No new games to review.")
         for path, black in new:
             print()
-            analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine))
+            analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine,
+                                            comment=args.comment))
         return
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
         data = json.load(open(args.rerender))
         if backfill_explanations(data, engine_path(args)):
             print("Added move explanations to the saved analysis.")
+        if args.comment and "commentary" not in data:
+            add_commentary(data)
         write_review(data, out)
         print(f"Review page: {out}"); return
     analyze_game(args)
@@ -610,6 +707,8 @@ def analyze_game(args):
             "accuracy": [round(sum(acc[c]) / max(1, len(acc[c])), 1) for c in (chess.WHITE, chess.BLACK)],
             "counts": [counts[chess.WHITE], counts[chess.BLACK]],
         }
+        if args.comment:
+            add_commentary(data)
         write_review(data, out)
         print(f"\nReview page: {out}")
 
