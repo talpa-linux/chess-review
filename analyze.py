@@ -42,6 +42,11 @@ def hanging_value(board: chess.Board, color: chess.Color) -> int:
         defended = bool(board.attackers(color, sq))
         if defended:  # a king cannot capture a defended piece
             attackers.discard(board.king(not color))
+        if board.turn != color:
+            # Opponent to move: only count captures that are actually legal (e.g. not while in check
+            # unless the capture answers it).
+            attackers = chess.SquareSet(a for a in attackers if any(
+                board.is_legal(chess.Move(a, sq, promotion=p)) for p in (None, chess.QUEEN)))
         if not attackers:
             continue
         cheapest = min(VALUES[board.piece_type_at(a)] for a in attackers)
@@ -343,6 +348,9 @@ def add_commentary(data, model="sonnet"):
     for i, m in enumerate(data["moves"]):
         no = f"{i // 2 + 1}{'.' if i % 2 == 0 else '...'}"
         mover = "White" if i % 2 == 0 else "Black"
+        if mover != me:  # opponent's move: just enough context, no detail to explain
+            rows.append(f"ply {i + 1} | {no}{m['san']} | {mover} (opponent) | eval {m['eval']}")
+            continue
         row = f"ply {i + 1} | {no}{m['san']} | {mover} | {m['label']} | eval {m['eval']} | loss {m['loss']}"
         if m["loss"] > 2 and m["best_uci"] != m["uci"]:
             row += f" | best {m['best_san']} | line {m['line']}"
@@ -354,8 +362,8 @@ The player you are coaching played {me} in this game: {data['white']} ({data.get
 {data['black']} ({data.get('blackElo', '?')}), result {data.get('result', '')} ({data.get('termination', '')}).
 They are a beginner: use plain words, name pieces and squares ("your knight on d4"), avoid heavy notation.
 
-Pick the 0 to 3 moments that teach the most (turning points: blunders, missed wins, real sacrifices,
-a clever tactic by either side). Skip moments in positions that were already completely decided, and pick
+Comment only on the player's own moves ({me}), never explain the opponent's moves. Pick the 0 to 3
+of their moves that teach the most (turning points: blunders, missed wins, real sacrifices, clever tactics). Skip moments in positions that were already completely decided, and pick
 none if nothing is worth saying. For each, write 1-3 sentences addressed to the player as "you": what
 happened, the idea or tactic (fork, pin, hanging piece, back-rank mate...), and what to do instead.
 Only use facts from the table below (labels, evals, engine best moves and lines, notes); don't invent lines.
@@ -365,6 +373,7 @@ Eval is from White's side (+ good for White). Loss = win chance the mover gave a
 {chr(10).join(rows)}"""
     cmd = [exe, "-p", "--model", model, "--tools", "", "--no-session-persistence", "--strict-mcp-config",
            "--output-format", "json", "--json-schema", json.dumps(COMMENT_SCHEMA)]
+    print("Writing coach's notes with the Claude CLI…", flush=True)
     try:
         # Run outside the repo so the CLI doesn't pick up this project's CLAUDE.md files.
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300,
@@ -376,7 +385,8 @@ Eval is from White's side (+ good for White). Loss = win chance the mover gave a
         return False
     n = len(data["moves"])
     data["commentary"] = sorted(({"ply": int(c["ply"]), "text": str(c["text"]).strip()}
-                                 for c in comments[:3] if 1 <= int(c["ply"]) <= n and str(c["text"]).strip()),
+                                 for c in comments[:3] if 1 <= int(c["ply"]) <= n and (int(c["ply"]) % 2 == 0) == (me == "Black")
+                                 and str(c["text"]).strip()),
                                 key=lambda c: c["ply"])
     print(f"Commentary: {len(data['commentary'])} comment(s).")
     return True
@@ -530,15 +540,26 @@ def fetch_games(user, count):
             break
     recent = recent[-count:]
 
-    known = set()
+    # Games already saved: reviewed ones are skipped; a PGN without a review (an analysis that was
+    # interrupted) is analysed again from the saved file.
+    reviewed, unfinished = set(), {}
     for p in glob.glob(os.path.join(GAMES, "*.pgn")):
         gid = game_id(open(p, encoding="utf-8").read())
-        if gid:
-            known.add(gid)
+        if gid and os.path.exists(p[:-4] + "_review.json"):
+            reviewed.add(gid)
+        elif gid:
+            unfinished[gid] = p
     new = []
     for g in recent:
-        if game_id(g["pgn"]) in known:
+        gid = game_id(g["pgn"])
+        if gid in reviewed:
             print(f"Already reviewed: {g['url']}")
+            continue
+        if gid in unfinished:
+            path = unfinished[gid]
+            black = g["black"]["username"].lower() == user.lower()
+            print(f"Saved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'}, not reviewed yet)")
+            new.append((path, black))
             continue
         black = g["black"]["username"].lower() == user.lower()
         opp = re.sub(r"[^A-Za-z0-9_-]", "", g["white" if black else "black"]["username"])
@@ -565,6 +586,7 @@ def main():
                     help="download and review USERNAME's latest chess.com games (skips ones already in games/)")
     ap.add_argument("--count", type=int, default=1, help="with --fetch: how many recent games to check (default 1)")
     ap.add_argument("--index", action="store_true", help="only rebuild index.html (the list of all reviews)")
+    ap.add_argument("--progress", action="store_true", help="print PROGRESS i/n lines while analysing (for server.py)")
     ap.add_argument("--comment", action="store_true",
                     help="add 0-3 coach comments to the page via the Claude CLI (`claude -p`); with --rerender, "
                          "only if the saved data has none yet")
@@ -579,7 +601,7 @@ def main():
         for path, black in new:
             print()
             analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine,
-                                            comment=args.comment))
+                                            comment=args.comment, progress=args.progress))
         return
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
@@ -612,6 +634,8 @@ def analyze_game(args):
             infos.append(None)
         else:
             infos.append(engine.analyse(board, chess.engine.Limit(depth=args.depth), multipv=2))
+        if getattr(args, "progress", False):
+            print(f"PROGRESS {i + 1}/{len(moves) + 1}", flush=True)
         if i < len(moves):
             board.push(moves[i])
     engine.quit()

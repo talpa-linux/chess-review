@@ -14,7 +14,7 @@ API (all JSON):
   POST /api/check[?force=1]        look for new chess.com games and review them (background job)
   GET  /api/status                 state of that job
 """
-import argparse, http.server, json, os, shutil, subprocess, sys, threading, time, urllib.parse
+import argparse, http.server, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse
 import chess, chess.engine
 
 import analyze
@@ -75,25 +75,33 @@ class App:
 
     def _run_check(self):
         cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--fetch", self.args.user,
-               "--count", str(self.args.count), "--depth", str(self.args.depth)]
+               "--count", str(self.args.count), "--depth", str(self.args.depth), "--progress"]
         if not self.args.no_comment:
             cmd.append("--comment")
         try:
-            p = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            current = ""
+            p = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                 env=dict(os.environ, PYTHONUNBUFFERED="1"))
+            opponents = []   # games are all saved first, then analysed one by one in that order
+
+            def label():
+                i, n = self.job["finished"], len(opponents)
+                who = f"your game vs {opponents[i]}" if i < n else "the next game"
+                return who + (f" ({i + 1} of {n})" if n > 1 else "")
+
             for line in p.stdout:
                 line = line.strip()
                 if line.startswith("Saved "):
                     self.job["new"] += 1
-                elif line.startswith("# ") and " vs " in line:
-                    current = line[2:].split("  result")[0]
-                    self.job["message"] = f"Analysing {current} (about 1-3 minutes)…"
-                elif line.startswith("Commentary"):
-                    pass
+                    m = re.search(r"-vs-(.+?)(?:-\d+)?\.pgn", line)
+                    opponents.append(m.group(1) if m else "?")
+                    self.job["message"] = f"Found {len(opponents)} new game{'s' if len(opponents) > 1 else ''}…"
+                elif line.startswith("PROGRESS "):
+                    done, total = map(int, line.split()[1].split("/"))
+                    self.job["message"] = f"Analysing {label()}: {round(100 * done / total)}%"
+                elif line.startswith("Writing coach"):
+                    self.job["message"] = f"Writing coach's notes for {label()}…"
                 elif line.startswith("Review page:"):
                     self.job["finished"] += 1
-                    if self.job["finished"] < self.job["new"]:
-                        self.job["message"] = "Analysing the next game…"
             p.wait()
             if p.returncode:
                 self.job["error"] = "The game check failed; see the server log."
