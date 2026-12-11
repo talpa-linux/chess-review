@@ -27,8 +27,10 @@ When the user asks to review their latest game(s) and you know their chess.com u
 .venv/bin/python analyze.py --fetch <username> --depth 18 [--count 3]
 ```
 This downloads their most recent standard games from the public chess.com API (no login), skips games already
-in `games/` (matched by chess.com game number), saves each as `games/<date>-vs-<opponent>.pgn`, works out
-`--black` from the username and runs the analysis. `--count N` checks the last N games (default 1). It prints
+in `games/` (matched by chess.com game id: the old number or the newer UUID in the PGN's Link, both are checked),
+saves each as `games/<date>-vs-<opponent>.pgn`, works out `--black` from the username and runs the analysis,
+newest game first. `--count N` checks the last N games (default 1); `--skip N` leaves out the newest N;
+`--background` runs at the lowest CPU priority with 2 Stockfish threads. It prints
 "No new games to review." when there is nothing new. Then open the page and explain as in steps 4-5 below.
 
 ## The index page
@@ -44,9 +46,13 @@ one bookmark for every game. `--index` rebuilds it alone.
 move, Stockfish eval of any position, background chess.com check). Run it with
 `.venv/bin/python server.py --user <chess.com username>` (or set it up as a login service, e.g. a systemd
 user unit, so it is always on). With it running:
-- Opening the index page checks chess.com for new games (only the latest one, `--count N` for more; at most every 2 minutes; the
-  "Check for new games" button forces it) and reviews them in the background with
+- Opening the index page checks chess.com for new games (the newest 5, `--count N` to change; at most every
+  2 minutes; the "Check for new games" button forces it) and reviews them at full speed, newest first, with
   `analyze.py --fetch ... --comment`. The page reloads when they're done.
+- Older games are reviewed slowly in the background, for statistics later: up to `--backfill 100` games past the
+  newest 5, at the lowest CPU priority with 2 Stockfish threads (`--backfill-threads`), no coach's notes. It starts
+  a minute after the server and again every 6 hours (`--backfill-interval`); a new-game check stops it first and it
+  resumes afterwards (an interrupted game is redone from its saved PGN). The index page shows its progress.
 - On a review page you can click or drag pieces (either side) to try other moves. The eval bar,
   best-move arrow and engine line update live; ← takes a move back, Esc returns to the game.
   Opened as a plain file (no server), the pages still work but pieces can't be moved.

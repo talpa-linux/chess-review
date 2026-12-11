@@ -41,7 +41,9 @@ your reviewed games, newest first, with links to each review.
 ```
 
 Open http://localhost:8765/. The page lists all your reviewed games and checks chess.com for new ones,
-reviewing them in the background. On a review page you can drag pieces to try other moves and see the
+reviewing the newest ones first at full speed. After that it slowly reviews up to 100 older games at the lowest
+CPU priority (2 Stockfish threads), so you can still use your computer; a new game always jumps the queue.
+On a review page you can drag pieces to try other moves and see the
 evaluation and best line update live. If the [Claude Code](https://claude.com/claude-code) CLI is installed,
 new reviews also get up to three short coach's notes.
 

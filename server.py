@@ -4,7 +4,9 @@
     .venv/bin/python server.py --user <chess.com username> [--port 8765]
 
 Open http://localhost:8765/ : the list of reviewed games. Opening it checks chess.com for new games and
-analyses them in the background (Stockfish + optional Claude CLI commentary). On a review page you can move
+analyses them in the background (Stockfish + optional Claude CLI commentary), newest first. When that is done,
+older games (up to --backfill of them) are reviewed slowly at the lowest CPU priority, for statistics later;
+a check for new games stops that background work first and it resumes afterwards. On a review page you can move
 the pieces to try other moves; this server checks the moves and evaluates the positions with Stockfish.
 
 API (all JSON):
@@ -14,7 +16,7 @@ API (all JSON):
   POST /api/check[?force=1]        look for new chess.com games and review them (background job)
   GET  /api/status                 state of that job
 """
-import argparse, http.server, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse
+import argparse, http.server, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.parse
 import chess, chess.engine
 
 import analyze
@@ -30,6 +32,10 @@ class App:
         self.cache = {}
         self.job_lock = threading.Lock()
         self.job = {"running": False, "message": "", "new": 0, "finished": 0, "last_check": 0, "error": ""}
+        # Background reviews of older games: one low-priority analyze.py process at a time.
+        self.bg_lock = threading.Lock()
+        self.bg_proc = None
+        self.bg = {"running": False, "message": "", "done": 0, "last_run": 0}
 
     # --- engine -------------------------------------------------------------------------------------------
     def evaluate(self, fen):
@@ -70,18 +76,21 @@ class App:
                 return {"started": False, "reason": "checked recently"}
             self.job.update(running=True, message="Checking chess.com for new games…", new=0, finished=0,
                             error="", last_check=time.time())
+        self.stop_backfill()  # the newest games get the whole CPU
         threading.Thread(target=self._run_check, daemon=True).start()
         return {"started": True}
 
     def _run_check(self):
         cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--fetch", self.args.user,
                "--count", str(self.args.count), "--depth", str(self.args.depth), "--progress"]
+        if self.args.engine:
+            cmd += ["--engine", self.args.engine]
         if not self.args.no_comment:
             cmd.append("--comment")
         try:
             p = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                  env=dict(os.environ, PYTHONUNBUFFERED="1"))
-            opponents = []   # games are all saved first, then analysed one by one in that order
+            opponents = []   # games are listed first ("Queued: vs X"), then analysed one by one, newest first
 
             def label():
                 i, n = self.job["finished"], len(opponents)
@@ -90,10 +99,9 @@ class App:
 
             for line in p.stdout:
                 line = line.strip()
-                if line.startswith("Saved "):
+                if line.startswith("Queued: vs "):
                     self.job["new"] += 1
-                    m = re.search(r"-vs-(.+?)(?:-\d+)?\.pgn", line)
-                    opponents.append(m.group(1) if m else "?")
+                    opponents.append(line.split()[2])
                     self.job["message"] = f"Found {len(opponents)} new game{'s' if len(opponents) > 1 else ''}…"
                 elif line.startswith("PROGRESS "):
                     done, total = map(int, line.split()[1].split("/"))
@@ -112,6 +120,80 @@ class App:
         finally:
             self.job["running"] = False
             self.job["last_check"] = time.time()
+            self.start_backfill()
+
+    # --- background reviews of older games -------------------------------------------------------------------
+    def start_backfill(self, force=True):
+        """Start reviewing older games at low priority, unless that is off, already running, or a new-game
+        check is busy. force=False (the timer) only starts it once --backfill-interval has passed."""
+        with self.bg_lock:
+            if (not self.args.user or self.args.backfill <= 0 or self.bg_proc or self.job["running"]
+                    or (not force and time.time() - self.bg["last_run"] < self.args.backfill_interval)):
+                return
+            cmd = [sys.executable, os.path.join(HERE, "analyze.py"), "--fetch", self.args.user,
+                   "--skip", str(self.args.count), "--count", str(self.args.backfill), "--depth", str(self.args.depth),
+                   "--background", "--threads", str(self.args.backfill_threads), "--progress"]
+            if self.args.engine:
+                cmd += ["--engine", self.args.engine]
+            # Own process group, so stopping it also stops its Stockfish.
+            self.bg_proc = subprocess.Popen(cmd, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, start_new_session=True,
+                                            env=dict(os.environ, PYTHONUNBUFFERED="1"))
+            self.bg.update(running=True, message="Looking for older games to review in the background…", done=0)
+        threading.Thread(target=self._watch_backfill, args=(self.bg_proc,), daemon=True).start()
+
+    def _watch_backfill(self, p):
+        queued, opp = 0, "?"
+        try:
+            for line in p.stdout:
+                line = line.strip()
+                if line.startswith("Queued: vs "):
+                    queued += 1
+                elif line.startswith("Saved "):
+                    m = re.search(r"-vs-(.+?)(?:-\d+)?\.pgn", line)
+                    opp = m.group(1) if m else "?"
+                elif line.startswith("PROGRESS "):
+                    done, total = map(int, line.split()[1].split("/"))
+                    self.bg["message"] = (f"Background: older game vs {opp} ({self.bg['done'] + 1} of {queued}), "
+                                          f"{round(100 * done / total)}%")
+                elif line.startswith("Review page:"):
+                    self.bg["done"] += 1
+        finally:
+            code = p.wait()
+            with self.bg_lock:
+                if self.bg_proc is p:
+                    self.bg_proc = None
+                stopped = code < 0   # killed by stop_backfill (SIGTERM) or the system
+                self.bg["running"] = False
+                if stopped:
+                    self.bg["message"] = ""   # resumes after the new-game check
+                else:
+                    self.bg["last_run"] = time.time()
+                    n = self.bg["done"]
+                    self.bg["message"] = (f"Background: reviewed {n} older game{'s' if n != 1 else ''}." if n else "")
+                    if code:
+                        print(f"Background review exited with code {code}", file=sys.stderr)
+
+    def stop_backfill(self):
+        with self.bg_lock:
+            p = self.bg_proc
+        if p and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait(timeout=10)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def backfill_timer(self):
+        """Runs forever: start the background reviews shortly after launch, then every --backfill-interval
+        (older games keep coming as new ones push them past the newest --count)."""
+        time.sleep(60)
+        while True:
+            self.start_backfill(force=False)
+            time.sleep(600)
 
 
 def make_handler(app):
@@ -142,7 +224,7 @@ def make_handler(app):
             q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
             try:
                 if url.path == "/api/status":
-                    return self.send_json(dict(app.job, user=bool(app.args.user)))
+                    return self.send_json(dict(app.job, user=bool(app.args.user), background=app.bg["message"]))
                 board = chess.Board(q["fen"])
                 if url.path == "/api/legal":
                     return self.send_json({"moves": [m.uci() for m in board.legal_moves]})
@@ -180,7 +262,14 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--depth", type=int, default=18, help="Stockfish depth for full game reviews (default 18)")
     ap.add_argument("--eval-depth", type=int, default=20, help="max depth for live evals (also capped at 3 s)")
-    ap.add_argument("--count", type=int, default=1, help="how many recent chess.com games to auto-review (default 1: only the latest)")
+    ap.add_argument("--count", type=int, default=5,
+                    help="how many of the newest chess.com games to review at full speed, newest first (default 5)")
+    ap.add_argument("--backfill", type=int, default=100,
+                    help="then review up to this many older games in the background (default 100, 0 = off)")
+    ap.add_argument("--backfill-threads", type=int, default=2,
+                    help="Stockfish threads for background reviews, at the lowest CPU priority (default 2)")
+    ap.add_argument("--backfill-interval", type=int, default=6 * 3600,
+                    help="seconds between background runs once one has finished (default 6 h)")
     ap.add_argument("--min-interval", type=int, default=120,
                     help="seconds between automatic checks when pages are reloaded (default 120)")
     ap.add_argument("--no-comment", action="store_true", help="don't ask the Claude CLI for page commentary")
@@ -190,6 +279,7 @@ def main():
         sys.exit(f"Stockfish not found at {analyze.engine_path(args)}; pass --engine.")
     analyze.write_index()
     app = App(args)
+    threading.Thread(target=app.backfill_timer, daemon=True).start()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(app))
     print(f"Chess review on http://localhost:{args.port}/" + (f"  (chess.com user: {args.user})" if args.user else ""))
     try:
@@ -197,6 +287,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        app.stop_backfill()
         if app.engine:
             app.engine.quit()
 

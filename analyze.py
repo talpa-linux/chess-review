@@ -3,10 +3,11 @@
 
 Usage:  python analyze.py games/game.pgn [--depth 20] [--black]
         python analyze.py --fetch USERNAME [--count 3]         # latest chess.com games
+        python analyze.py --fetch USERNAME --skip 5 --count 100 --background   # older games, low CPU
         python analyze.py --rerender games/game_review.json   # rebuild page only
         python analyze.py --index                              # rebuild index.html only
 """
-import argparse, base64, glob, html, io, json, math, os, re, shutil, sys, urllib.request
+import argparse, base64, glob, html, io, json, math, os, re, shutil, sys, time, urllib.request
 import chess, chess.engine, chess.pgn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -397,11 +398,19 @@ def engine_path(args):
             or shutil.which("stockfish.exe") or "/usr/games/stockfish")
 
 
+def write_file(path, text):
+    """Write a file atomically: a run that is stopped halfway (server.py stops background reviews when a
+    new game needs the CPU) never leaves a half-written page or JSON behind."""
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def write_review(data, out):
-    """Render the graphical review page from analysis data (also saved as JSON for re-rendering)."""
+    """Render the graphical review page from analysis data (also saved as JSON for re-rendering).
+    The JSON is written last: its existence marks the game as reviewed."""
     here = os.path.dirname(os.path.abspath(__file__))
-    with open(out.rsplit(".", 1)[0] + ".json", "w") as jf:
-        json.dump(data, jf)
     tpl = open(os.path.join(here, "review_template.html"), encoding="utf-8").read()
     pieces = {}
     for c in "wb":
@@ -409,8 +418,8 @@ def write_review(data, out):
             with open(os.path.join(here, "pieces", "staunty", f"{c}{pt}.svg"), "rb") as pf:
                 pieces[c + pt] = "data:image/svg+xml;base64," + base64.b64encode(pf.read()).decode()
     tpl = tpl.replace("/*PIECES*/null", json.dumps(pieces))
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(tpl.replace("/*GAME_DATA*/null", json.dumps(data).replace("</", "<\\/")))
+    write_file(out, tpl.replace("/*GAME_DATA*/null", json.dumps(data).replace("</", "<\\/")))
+    write_file(out.rsplit(".", 1)[0] + ".json", json.dumps(data))
     write_index()
 
 
@@ -500,9 +509,10 @@ async function poll() {{
   btn.hidden = !s.user;
   btn.disabled = s.running;
   st.className = s.running ? "busy" : "";
-  st.textContent = s.error || s.message || "";
+  st.textContent = [s.error || s.message, s.running ? "" : s.background].filter(Boolean).join(" · ");
   if (s.running) {{ wasRunning = true; setTimeout(poll, 2000); }}
   else if (wasRunning && s.finished) location.reload();
+  else if (s.background) setTimeout(poll, 10000);  // older games being reviewed slowly in the background
 }}
 async function check(force) {{
   try {{ await fetch("/api/check" + (force ? "?force=1" : ""), {{method: "POST"}}); }} catch {{ return; }}
@@ -513,32 +523,33 @@ if (location.protocol.startsWith("http")) check(false);
 </script>
 </body></html>
 """
-    with open(os.path.join(HERE, "index.html"), "w", encoding="utf-8") as f:
-        f.write(page)
+    write_file(os.path.join(HERE, "index.html"), page)
 
 
 def game_id(text):
-    """chess.com game number from a PGN's Link header (pasted or fetched)."""
-    m = re.search(r'\[Link "[^"]*?/(\d{6,})', text)
-    return m.group(1) if m else None
+    """chess.com game id from a PGN's Link header (pasted or fetched): the part after /game/live/,
+    either an old numeric id (.../live/123456789) or a newer UUID (.../live/3cba5ccd-f4f4-...)."""
+    m = re.search(r'\[Link "[^"]*?/game/(?:(?:live|daily)/)?([0-9A-Za-z-]{6,})', text)
+    return m.group(1).lower() if m else None
 
 
-def fetch_games(user, count):
-    """Download the user's latest `count` standard chess.com games that aren't in games/ yet.
-    Returns [(pgn_path, user_is_black), ...], oldest first."""
+def fetch_games(user, count, skip=0):
+    """The user's chess.com standard games that still need a review, newest first: of their latest
+    `skip + count` games, the `count` after the newest `skip`. Nothing is saved yet (save_game does that
+    just before the analysis). Returns [(saved_path_or_None, game_json, user_is_black), ...]."""
     def get(url):
         req = urllib.request.Request(url, headers={"User-Agent": "chess-review/1.0 (personal game analysis script)"})
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
 
     archives = get(f"https://api.chess.com/pub/player/{user.lower()}/games/archives")["archives"]
-    recent = []
+    recent = []  # newest first
     for url in reversed(archives):  # newest month first
         games = [g for g in get(url)["games"] if g.get("rules") == "chess" and g.get("pgn")]
-        recent = sorted(games, key=lambda g: g["end_time"]) + recent
-        if len(recent) >= count:
+        recent += sorted(games, key=lambda g: g["end_time"], reverse=True)
+        if len(recent) >= skip + count:
             break
-    recent = recent[-count:]
+    recent = recent[skip:skip + count]
 
     # Games already saved: reviewed ones are skipped; a PGN without a review (an analysis that was
     # interrupted) is analysed again from the saved file.
@@ -549,29 +560,37 @@ def fetch_games(user, count):
             reviewed.add(gid)
         elif gid:
             unfinished[gid] = p
-    new = []
+    todo = []
     for g in recent:
-        gid = game_id(g["pgn"])
-        if gid in reviewed:
+        ids = api_ids(g)
+        black = g["black"]["username"].lower() == user.lower()
+        if ids & reviewed:
             print(f"Already reviewed: {g['url']}")
             continue
-        if gid in unfinished:
-            path = unfinished[gid]
-            black = g["black"]["username"].lower() == user.lower()
-            print(f"Saved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'}, not reviewed yet)")
-            new.append((path, black))
-            continue
-        black = g["black"]["username"].lower() == user.lower()
-        opp = re.sub(r"[^A-Za-z0-9_-]", "", g["white" if black else "black"]["username"])
-        date = re.search(r'\[Date "([\d.]+)"', g["pgn"]).group(1).replace(".", "-")
-        path, n = os.path.join(GAMES, f"{date}-vs-{opp}.pgn"), 2
-        while os.path.exists(path):
-            path, n = os.path.join(GAMES, f"{date}-vs-{opp}-{n}.pgn"), n + 1
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(g["pgn"].rstrip() + "\n")
-        print(f"Saved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'})")
-        new.append((path, black))
-    return new
+        gid = next((i for i in ids if i in unfinished), None)
+        opp = g["white" if black else "black"]["username"]
+        print(f"Queued: vs {opp} ({time.strftime('%Y-%m-%d', time.gmtime(g['end_time']))}, "
+              f"{'Black' if black else 'White'}{', not finished last time' if gid in unfinished else ''})")
+        todo.append((unfinished.get(gid), g, black))
+    return todo
+
+
+def api_ids(g):
+    """Every id a chess.com API game is known by: its PGN's Link (now a UUID), its number from the game
+    URL and its UUID. Older saved PGNs have the number in their Link, newer ones the UUID."""
+    return {i for i in (game_id(g.get("pgn", "")), g.get("url", "").rstrip("/").rsplit("/", 1)[-1],
+                        (g.get("uuid") or "").lower()) if i}
+
+
+def save_game(g, black):
+    """Save a fetched game as games/<date>-vs-<opponent>.pgn and return the path."""
+    opp = re.sub(r"[^A-Za-z0-9_-]", "", g["white" if black else "black"]["username"])
+    date = re.search(r'\[Date "([\d.]+)"', g["pgn"]).group(1).replace(".", "-")
+    path, n = os.path.join(GAMES, f"{date}-vs-{opp}.pgn"), 2
+    while os.path.exists(path):
+        path, n = os.path.join(GAMES, f"{date}-vs-{opp}-{n}.pgn"), n + 1
+    write_file(path, g["pgn"].rstrip() + "\n")
+    return path
 
 
 def main():
@@ -585,6 +604,11 @@ def main():
     ap.add_argument("--fetch", metavar="USERNAME",
                     help="download and review USERNAME's latest chess.com games (skips ones already in games/)")
     ap.add_argument("--count", type=int, default=1, help="with --fetch: how many recent games to check (default 1)")
+    ap.add_argument("--skip", type=int, default=0,
+                    help="with --fetch: leave out the newest N games (e.g. --skip 5 --count 100 for older games)")
+    ap.add_argument("--threads", type=int, help="Stockfish threads (default: all CPU cores but two)")
+    ap.add_argument("--background", action="store_true",
+                    help="run politely: lowest CPU priority and 2 Stockfish threads (unless --threads is given)")
     ap.add_argument("--index", action="store_true", help="only rebuild index.html (the list of all reviews)")
     ap.add_argument("--progress", action="store_true", help="print PROGRESS i/n lines while analysing (for server.py)")
     ap.add_argument("--comment", action="store_true",
@@ -594,14 +618,21 @@ def main():
     if args.index:
         write_index()
         print("Index: index.html"); return
+    if args.background:
+        try:
+            os.nice(19)  # Stockfish inherits this: other programs always get the CPU first
+        except (AttributeError, OSError):
+            pass
+        args.threads = args.threads or 2
     if args.fetch:
-        new = fetch_games(args.fetch, args.count)
-        if not new:
+        todo = fetch_games(args.fetch, args.count, args.skip)
+        if not todo:
             print("No new games to review.")
-        for path, black in new:
-            print()
+        for path, g, black in todo:
+            path = path or save_game(g, black)
+            print(f"\nSaved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'})", flush=True)
             analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine,
-                                            comment=args.comment, progress=args.progress))
+                                            comment=args.comment, progress=args.progress, threads=args.threads))
         return
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
@@ -622,7 +653,8 @@ def analyze_game(args):
         sys.exit("Could not read any moves from that PGN.")
 
     engine = chess.engine.SimpleEngine.popen_uci(engine_path(args))
-    engine.configure({"Threads": max(1, (shutil.os.cpu_count() or 2) - 2), "Hash": 1024})
+    threads = getattr(args, "threads", None) or max(1, (os.cpu_count() or 2) - 2)
+    engine.configure({"Threads": threads, "Hash": 1024 if threads > 2 else 256})
 
     board = game.board()
     moves = list(game.mainline_moves())
