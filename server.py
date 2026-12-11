@@ -180,7 +180,7 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--depth", type=int, default=18, help="Stockfish depth for full game reviews (default 18)")
     ap.add_argument("--eval-depth", type=int, default=20, help="max depth for live evals (also capped at 3 s)")
-    ap.add_argument("--count", type=int, default=5, help="how many recent chess.com games to check (default 5)")
+    ap.add_argument("--count", type=int, default=1, help="how many recent chess.com games to auto-review (default 1: only the latest)")
     ap.add_argument("--min-interval", type=int, default=120,
                     help="seconds between automatic checks when pages are reloaded (default 120)")
     ap.add_argument("--no-comment", action="store_true", help="don't ask the Claude CLI for page commentary")

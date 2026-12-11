@@ -44,7 +44,7 @@ one bookmark for every game. `--index` rebuilds it alone.
 move, Stockfish eval of any position, background chess.com check). Run it with
 `.venv/bin/python server.py --user <chess.com username>` (or set it up as a login service, e.g. a systemd
 user unit, so it is always on). With it running:
-- Opening the index page checks chess.com for new games (last 5, at most every 2 minutes; the
+- Opening the index page checks chess.com for new games (only the latest one, `--count N` for more; at most every 2 minutes; the
   "Check for new games" button forces it) and reviews them in the background with
   `analyze.py --fetch ... --comment`. The page reloads when they're done.
 - On a review page you can click or drag pieces (either side) to try other moves. The eval bar,
