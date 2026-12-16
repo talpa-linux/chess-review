@@ -104,6 +104,13 @@ svg.arrows { position: absolute; inset: 0; width: 100%; height: 100%; animation:
 .mv:hover { background: var(--panel2); }
 .mv.cur { background: #4a5b77; }
 .mv .dot { width: 15px; height: 15px; font-size: 8px; }
+.mv .t { font-size: 10px; font-weight: 400; color: var(--muted); }
+.mv .t.long { color: #f59a45; }
+.tools button.on { background: #4a5b77; border-color: #4a5b77; }
+.tools button[hidden] { display: none; }
+.comment .opening { color: var(--text); }
+.comment .xbtns { display: flex; gap: 6px; margin-top: 10px; }
+.comment p.good { color: #8fd16a; } .comment p.bad { color: #f0705a; }
 .hint { color: var(--muted); font-size: 12px; text-align: center; }
 
 /* trying your own moves */
@@ -153,6 +160,8 @@ svg.arrows { position: absolute; inset: 0; width: 100%; height: 100%; animation:
       <button id="bPrevKey">◀ Key moment</button>
       <button id="bNextKey">Key moment ▶</button>
       <button id="bFlip">Flip board</button>
+      <button id="bPractice" title="Retry your mistakes (P)">Practice my mistakes</button>
+      <button id="bThreat" title="What is the opponent threatening? (T)">Show threat</button>
     </div>
     <div class="card moves"><table id="moves"></table></div>
     <div class="hint" id="hint"></div>
@@ -306,7 +315,7 @@ function drawPieces(anims = []) {
   }
 }
 
-const arrow = (uci, color, id) => {
+const arrow = (uci, color, id, dash) => {
   const [c1, r1] = sqPos(uci.slice(0, 2)), [c2, r2] = sqPos(uci.slice(2, 4));
   const x1 = c1 + .5, y1 = r1 + .5, x2 = c2 + .5, y2 = r2 + .5;
   const len = Math.hypot(x2 - x1, y2 - y1), ux = (x2 - x1) / len, uy = (y2 - y1) / len;
@@ -314,12 +323,14 @@ const arrow = (uci, color, id) => {
   return `<defs><marker id="${id}" markerWidth="3" markerHeight="3" refX="1.4" refY="1.5" orient="auto">
     <path d="M0,0 L3,1.5 L0,3 z" fill="${color}"/></marker></defs>
     <line x1="${x1}" y1="${y1}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width=".2" stroke-linecap="round"
-      opacity=".85" marker-end="url(#${id})"/>`;
+      opacity=".85" marker-end="url(#${id})"${dash ? ' stroke-dasharray=".25 .15"' : ""}/>`;
 };
 
 function drawOverlay() {
   let ov = "", arrows = "";
-  if (V && V.moves.length) {
+  if (P) {
+    if (P.state === "shown" || P.state === "right") arrows += arrow(G.moves[P.list[P.i] - 1].best_uci, "#5fbf3c", "ah");
+  } else if (V && V.moves.length) {
     const e = evalCache[view().fen];
     if (e && e.best_uci) arrows += arrow(e.best_uci, "#5fbf3c", "ah");
   } else {
@@ -332,6 +343,8 @@ function drawOverlay() {
       if (explaining(m) && m.reply_uci) arrows += arrow(m.reply_uci, "#e5432f", "ahr");
     }
   }
+  const t = threat();
+  if (t && t.e && t.e.best_uci) arrows += arrow(t.e.best_uci, "#e5432f", "aht", true);
   if (arrows) ov += `<svg class="arrows" viewBox="0 0 8 8">${arrows}</svg>`;
   document.getElementById("overlay").innerHTML = ov;
 }
@@ -375,6 +388,94 @@ function drawSummary() {
 }
 
 let explainOpen = false;
+// Practice (like Lichess's "Learn from your mistakes"): replay the position before each of your mistakes.
+// P = null, or {list: [ply of each mistake], i, state: "ask"|"checking"|"wrong"|"right"|"shown", msg}
+let P = null;
+const ME = G.flip ? 1 : 0;   // 0 = you played White
+const myMistakes = () => G.moves.map((m, i) => i + 1)
+  .filter(p => (p - 1) % 2 === ME && ["Mistake", "Miss", "Blunder"].includes(G.moves[p - 1].label));
+function startPractice() {
+  const list = myMistakes();
+  if (!list.length) return;
+  P = {list, i: 0}; showPuzzle();
+}
+function showPuzzle() {
+  V = null; sel = null; explainOpen = false; threatOn = false;
+  ply = P.list[P.i] - 1; P.state = "ask"; P.msg = ""; render();
+}
+const myWp = wp => ME ? 100 - wp : wp;   // White's win % -> yours
+async function practiceMove(from, to, choice) {
+  const m = G.moves[ply], fen = view().fen;
+  if (choice === m.uci) { P.state = "wrong"; P.msg = `That's what you played in the game (${m.san}). Try something else.`; return render(); }
+  P.state = "checking"; P.msg = ""; render();
+  let mv, e;
+  try {
+    mv = await api(`/api/move?fen=${encodeURIComponent(fen)}&uci=${choice}`);
+    e = choice === m.best_uci ? null : await api(`/api/eval?fen=${encodeURIComponent(mv.fen)}`);
+  } catch { P.state = "ask"; return render(); }
+  if (!P) return;
+  const before = myWp(ply > 0 ? G.moves[ply - 1].wp : 50);
+  const loss = e ? before - myWp(e.wp) : 0;
+  if (!e || loss <= 5) {
+    P.state = "right";
+    P.msg = !e ? `${mv.san} is the best move!` : `${mv.san} is a good move too! (The engine's favourite was ${m.best_san}.)`;
+    V = {base: ply, moves: [mv]};
+    const anims = [[from, to]], cr = castleRook(mv); if (cr) anims.push(cr);
+    render(anims); loadEval(mv.fen); return;
+  }
+  P.state = "wrong";
+  P.msg = `${mv.san} isn't it: your opponent would answer ${e.best_san}. Try again.`;
+  render();
+}
+function nextPuzzle() { if (P.i + 1 < P.list.length) { P.i++; showPuzzle(); } else stopPractice(); }
+function stopPractice() { const p = P ? P.list[P.i] : ply; P = null; V = null; ply = p; render(); }
+function drawPractice(el) {
+  const m = G.moves[P.list[P.i] - 1], who = ME ? "Black" : "White", no = moveNo(baseFen(P.list[P.i] - 1), 0);
+  const done = P.state === "right" || P.state === "shown";
+  let body = `<p>Move ${no.replace(/\.+$/, "")}: you're ${who}. In the game you played a ${m.label.toLowerCase()} here. Find a better move.</p>`;
+  if (P.state === "checking") body = `<p>Checking your move…</p>`;
+  else if (P.state === "shown") body = `<p class="good">The best move was <b>${m.best_san}</b> (green arrow).</p><p class="line">${m.line}</p>`;
+  else if (P.msg) body = `<p class="${P.state === "right" ? "good" : "bad"}">${P.msg}</p>` + (done ? `<p class="line">${m.line}</p>` : "");
+  const last = P.i + 1 >= P.list.length;
+  el.innerHTML = `<div class="headline"><span>Practice: your mistakes</span><span class="ev">${P.i + 1} / ${P.list.length}</span></div>${body}
+    <div class="xbtns">${done ? "" : `<button class="xbtn" id="pShow">Show answer</button>`}
+    <button class="xbtn" id="pNext">${done ? (last ? "Finish" : "Next mistake") : (last ? "Finish" : "Skip")}</button>
+    <button class="xbtn on" id="pStop">Stop</button></div>`;
+  const sb = document.getElementById("pShow");
+  if (sb) sb.onclick = () => { P.state = "shown"; render(); };
+  document.getElementById("pNext").onclick = nextPuzzle;
+  document.getElementById("pStop").onclick = stopPractice;
+}
+
+// Show threat (Lichess's "x"): the opponent's best move if it were their turn again.
+let threatOn = false;
+const threatPending = new Set();
+function threatFen(fen) {
+  const f = fen.split(" ");
+  f[1] = f[1] === "w" ? "b" : "w"; f[3] = "-";
+  return f.join(" ");
+}
+function threat() {           // {fen, e (eval, or undefined while loading)} or null
+  if (!threatOn || P) return null;
+  const v = view();
+  if (v.last && v.last.check) return {fen: null, check: true};
+  const fen = threatFen(v.fen);
+  if (!evalCache[fen] && !threatPending.has(fen)) {
+    threatPending.add(fen);
+    api(`/api/eval?fen=${encodeURIComponent(fen)}`).then(d => { evalCache[fen] = d; drawOverlay(); drawComment(); })
+      .catch(() => {}).finally(() => threatPending.delete(fen));
+  }
+  return {fen, e: evalCache[fen]};
+}
+function threatText() {
+  const t = threat();
+  if (!t) return "";
+  if (t.check) return `<p>Threat: the king is in check, deal with that first.</p>`;
+  if (!t.e) return `<p>Threat: thinking…</p>`;
+  if (!t.e.best_san) return "";
+  const v = view(), them = v.fen.split(" ")[1] === "w" ? "Black" : "White";
+  return `<p><b style="color:#f0705a">Threat:</b> if ${them} could move again, they'd play <b style="color:var(--text)">${t.e.best_san}</b> (red dashed arrow).</p>`;
+}
 const canExplain = m => !!(m && m.explain && m.explain.length);
 const explaining = m => explainOpen && canExplain(m);
 const bold = t => t.replace(/(\S+) \(/g, "<b>$1</b> (");
@@ -405,11 +506,13 @@ function drawComment() {
   const el = document.getElementById("comment");
   el.classList.toggle("open", ply > 0 && explaining(G.moves[ply - 1]));
   el.scrollTop = 0;
-  el.classList.toggle("var", !!V);
-  if (V) { el.classList.remove("open"); return drawVariation(el); }
+  el.classList.toggle("var", !!V && !P);
+  if (P) { el.classList.remove("open"); return drawPractice(el); }
+  if (V) { el.classList.remove("open"); drawVariation(el); el.insertAdjacentHTML("beforeend", threatText()); return; }
   if (ply === 0) {
     el.innerHTML = `<div class="headline">Starting position</div>
       <p>${G.white} vs ${G.black} · ${G.result} ${G.termination ? "· " + G.termination : ""}</p>
+      ${G.opening ? `<p>Opening: <span class="opening">${G.opening}</span></p>` : ""}
       <p>Use ← → to step through moves, or jump straight to the key moments.${API ? " Drag a piece to try your own moves." : ""}</p>`;
     return;
   }
@@ -420,6 +523,9 @@ function drawComment() {
              <p class="line">${m.line}</p>`;
   else if (m.label === "Brilliant") body += `<p>A strong sacrifice: the engine's top choice even though material is left hanging.</p>`;
   else if (m.label === "Great") body += `<p>The only good move here: every alternative was much worse.</p>`;
+  if (m.spent !== undefined) body += `<p>Time used: ${fmtTime(m.spent)} (${fmtTime(m.clk)} left on the clock).</p>`;
+  if (ply === Math.min(N, 6) && G.opening && !explaining(m)) body = `<p>Opening: <span class="opening">${G.opening}</span></p>` + body;
+  body = threatText() + body;
   if (explaining(m))
     body = m.explain.map(t => `<p>${bold(t)}</p>`).join("") +
            (m.reply_uci ? `<p style="color:var(--muted)">Red arrow: your opponent's best reply. Green arrow: the better move.</p>` : "");
@@ -429,10 +535,11 @@ function drawComment() {
   if (b) b.onclick = toggleExplain;
 }
 
+const fmtTime = s => s < 60 ? `${Math.round(s)}s` : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
 function drawMoves() {
   let html = "";
   for (let i = 0; i < N; i += 2) {
-    const cell = j => j < N ? `<span class="mv${ply === j + 1 ? " cur" : ""}" data-p="${j + 1}">${KEY.has(G.moves[j].label) ? dot(G.moves[j].label) : ""}${G.moves[j].san}</span>` : "";
+    const cell = j => j < N ? `<span class="mv${ply === j + 1 ? " cur" : ""}" data-p="${j + 1}">${KEY.has(G.moves[j].label) ? dot(G.moves[j].label) : ""}${G.moves[j].san}${G.moves[j].spent !== undefined ? `<span class="t${G.moves[j].spent >= 30 ? " long" : ""}">${fmtTime(G.moves[j].spent)}</span>` : ""}</span>` : "";
     html += `<tr><td class="no">${i / 2 + 1}.</td><td>${cell(i)}</td><td>${cell(i + 1)}</td></tr>`;
   }
   const t = document.getElementById("moves");
@@ -462,8 +569,15 @@ function drawGraph() {
 }
 
 function toggleExplain() { explainOpen = !explainOpen; drawOverlay(); drawComment(); }
-function go(p) { const prev = ply; V = null; sel = null; ply = Math.max(0, Math.min(N, p)); render(stepAnims(prev)); }
-function render(anims) { drawBoard(anims); drawEval(); drawPlayers(); drawComment(); drawMoves(); drawGraph(); drawNotes(); }
+function go(p) { const prev = ply; V = null; P = null; sel = null; ply = Math.max(0, Math.min(N, p)); render(stepAnims(prev)); }
+function drawButtons() {
+  const bp = document.getElementById("bPractice"), bt = document.getElementById("bThreat");
+  const n = myMistakes().length;
+  bp.hidden = !API || !n; bp.classList.toggle("on", !!P);
+  bp.textContent = P ? "Stop practice" : `Practice my mistakes (${n})`;
+  bt.hidden = !API; bt.classList.toggle("on", threatOn);
+}
+function render(anims) { drawButtons(); drawBoard(anims); drawEval(); drawPlayers(); drawComment(); drawMoves(); drawGraph(); drawNotes(); }
 function keyJump(dir) {
   const from = V ? V.base : ply;
   for (let p = from + dir; p >= 1 && p <= N; p += dir)
@@ -509,6 +623,7 @@ async function tryMove(from, to, animate) {
   sel = null;
   if (!uci) return render();
   const choice = uci.length === 5 ? from + to + "q" : uci;   // promote to a queen
+  if (P) { if (!V && P.state !== "checking") return practiceMove(from, to, choice); return render(); }
   if (!V && ply < N && G.moves[ply].uci === choice) return go(ply + 1);   // the game move: just follow the game
   let mv;
   try { mv = await api(`/api/move?fen=${encodeURIComponent(fen)}&uci=${choice}`); }
@@ -523,7 +638,7 @@ async function tryMove(from, to, animate) {
 }
 
 function undoTry() {
-  if (!V) return false;
+  if (!V || P) return false;
   const m = V.moves.pop();
   if (!V.moves.length) { const b = V.base; V = null; ply = b; }
   sel = null;
@@ -588,6 +703,8 @@ document.getElementById("bLast").onclick = () => go(N);
 document.getElementById("bPrevKey").onclick = () => keyJump(-1);
 document.getElementById("bNextKey").onclick = () => keyJump(1);
 document.getElementById("bFlip").onclick = () => { flip = !flip; render(); };
+document.getElementById("bPractice").onclick = () => P ? stopPractice() : startPractice();
+document.getElementById("bThreat").onclick = () => { threatOn = !threatOn; render(); };
 document.getElementById("moves").onclick = e => { const t = e.target.closest(".mv"); if (t) go(+t.dataset.p); };
 document.getElementById("graph").onclick = e => {
   const r = e.currentTarget.getBoundingClientRect();
@@ -596,17 +713,36 @@ document.getElementById("graph").onclick = e => {
 document.addEventListener("keydown", e => {
   if (e.key === "ArrowLeft") undoTry() || go(ply - 1);
   else if (e.key === "ArrowRight") go(V ? V.base + 1 : ply + 1);
-  else if (e.key === "Escape") { if (V) go(V.base); else { sel = null; drawSquares(); } }
+  else if (e.key === "Escape") { if (P) stopPractice(); else if (V) go(V.base); else { sel = null; drawSquares(); } }
   else if (e.key === "Home") go(0);
   else if (e.key === "End") go(N);
   else if (e.key === "f") { flip = !flip; render(); }
+  else if (e.key === "p" && API) { P ? stopPractice() : startPractice(); }
+  else if (e.key === "t" && API) { threatOn = !threatOn; render(); }
   else if (e.key === "e") { if (!V && ply && canExplain(G.moves[ply - 1])) toggleExplain(); }
   else return;
   e.preventDefault();
 });
-document.getElementById("hint").textContent = `Stockfish depth ${G.depth} · ← → step · Home/End · F flip · E explain` +
+document.getElementById("hint").textContent =
+  (G.quick ? `Quick look (depth ${G.depth}); the full review is running and replaces this page by itself` :
+   `Stockfish depth ${G.depth}`) + " · ← → step · Home/End · F flip · E explain · P practice · T threat" +
   (API ? " · drag pieces to try moves, Esc back to game" : "");
+// Coming back from a quick-look reload: stay on the same move.
+const keepPly = +sessionStorage.getItem("ply:" + location.pathname);
+sessionStorage.removeItem("ply:" + location.pathname);
+if (keepPly) ply = Math.min(N, keepPly);
 drawWood(); drawSummary(); render();
+// Quick look: watch for the full review and swap to it (not while you're trying your own moves).
+if (G.quick && API) {
+  const jsonUrl = location.pathname.replace(/\.html$/, ".json");
+  setInterval(async () => {
+    if (V) return;
+    try {
+      const d = await (await fetch(jsonUrl, {cache: "no-store"})).json();
+      if (!d.quick) { sessionStorage.setItem("ply:" + location.pathname, ply); location.reload(); }
+    } catch {}
+  }, 5000);
+}
 </script>
 </body>
 </html>

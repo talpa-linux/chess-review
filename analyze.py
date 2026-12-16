@@ -7,13 +7,63 @@ Usage:  python analyze.py games/game.pgn [--depth 20] [--black]
         python analyze.py --rerender games/game_review.json   # rebuild page only
         python analyze.py --index                              # rebuild index.html only
 """
-import argparse, base64, glob, html, io, json, math, os, re, shutil, sys, time, urllib.request
+import argparse, base64, contextlib, glob, html, io, json, math, os, re, shutil, sys, time, urllib.request
 import chess, chess.engine, chess.pgn
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GAMES = os.path.join(HERE, "games")
 
 VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 0}
+
+
+# Quick look: a shallow pass written within seconds so the game can be viewed while the full-depth
+# review runs. Opening moves are also analysed less deeply in the full review (they rarely need it).
+QUICK_DEPTH = 10
+OPENING_PLIES, OPENING_DEPTH = 6, 12
+
+
+def is_full_review(json_path):
+    """True when a finished, full-depth review exists (a quick look alone doesn't count)."""
+    try:
+        return not json.load(open(json_path)).get("quick")
+    except (OSError, ValueError):
+        return False
+
+
+def opening_name(headers):
+    """Opening name from chess.com's ECOUrl header ('Sicilian-Defense-Smith-Morra-Gambit-2...d5'), else ''."""
+    url = headers.get("ECOUrl", "")
+    name = url.rstrip("/").rsplit("/", 1)[-1] if "/openings/" in url else ""
+    name = re.split(r"-\d", name)[0].replace("-", " ").strip()
+    eco = headers.get("ECO", "")
+    return f"{name} ({eco})" if name and eco else name
+
+
+def clock_info(game):
+    """[(seconds left, seconds spent) or None, ...] per move from the PGN's [%clk] comments."""
+    tc = game.headers.get("TimeControl", "")
+    m = re.fullmatch(r"(\d+)(?:\+(\d+))?", tc)
+    nodes = list(game.mainline())
+    if not m or not nodes or nodes[0].clock() is None:
+        return [None] * len(nodes)
+    base, inc = int(m.group(1)), int(m.group(2) or 0)
+    last, out = [base, base], []
+    for i, node in enumerate(nodes):
+        clk = node.clock()
+        if clk is None:
+            out.append(None); continue
+        spent = max(0.0, last[i % 2] + (inc if i >= 2 else 0) - clk)
+        last[i % 2] = clk
+        out.append((round(clk, 1), round(spent, 1)))
+    return out
+
+
+def add_game_info(data, game):
+    """Opening name and per-move clock times (also filled in for older saved reviews)."""
+    data["opening"] = opening_name(game.headers)
+    for rec, c in zip(data["moves"], clock_info(game)):
+        if c:
+            rec["clk"], rec["spent"] = c
 
 
 def win_pct(score: chess.engine.PovScore, color: chess.Color) -> float:
@@ -457,7 +507,8 @@ def write_index():
             "colour": "Black" if me else "White", "outcome": outcome,
             "acc": "" if acc is None else f"{acc:.1f}", "term": d.get("termination", ""),
             "marks": " ".join(f'<span class="tag {k}">{counts[k]} {k}</span>'
-                              for k in ("Brilliant", "Great", "Blunder", "Mistake", "Miss") if counts.get(k)),
+                              for k in ("Brilliant", "Great", "Blunder", "Mistake", "Miss") if counts.get(k))
+                     + (' <span class="tag quick">quick look · full review running</span>' if d.get("quick") else ""),
         })
     rows.sort(key=lambda r: r["sort"], reverse=True)
     e = html.escape
@@ -483,7 +534,7 @@ h1 {{ font-size: 20px; margin: 0 0 4px; }} .sub {{ color: #a29e95; margin: 0 0 1
 .marks {{ display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }}
 .tag {{ font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #34322e; white-space: nowrap; }}
 .tag.Brilliant {{ color: #22bfa6; }} .tag.Great {{ color: #6f9cc9; }} .tag.Blunder {{ color: #e5432f; }}
-.tag.Mistake {{ color: #f59a45; }} .tag.Miss {{ color: #f0705a; }}
+.tag.Mistake {{ color: #f59a45; }} .tag.Miss {{ color: #f0705a; }} .tag.quick {{ color: #a29e95; font-style: italic; }}
 .acc {{ width: 52px; text-align: right; font-weight: 700; }}
 .acc::after {{ content: "%"; color: #a29e95; font-weight: 400; font-size: 12px; }} .acc:empty::after {{ content: ""; }}
 .top {{ display: flex; align-items: flex-start; gap: 12px; }} .top > div {{ flex: 1; }}
@@ -502,7 +553,7 @@ h1 {{ font-size: 20px; margin: 0 0 4px; }} .sub {{ color: #a29e95; margin: 0 0 1
 <script>
 // With server.py running, opening this page looks for new chess.com games and reviews them in the background.
 const st = document.getElementById("status"), btn = document.getElementById("check");
-let wasRunning = false;
+let wasRunning = false, seenReady = null;
 async function poll() {{
   let s;
   try {{ s = await (await fetch("/api/status")).json(); }} catch {{ return; }}
@@ -510,6 +561,8 @@ async function poll() {{
   btn.disabled = s.running;
   st.className = s.running ? "busy" : "";
   st.textContent = [s.error || s.message, s.running ? "" : s.background].filter(Boolean).join(" · ");
+  if (seenReady === null) seenReady = s.ready || 0;
+  else if ((s.ready || 0) > seenReady) return location.reload();  // a quick look is ready to open
   if (s.running) {{ wasRunning = true; setTimeout(poll, 2000); }}
   else if (wasRunning && s.finished) location.reload();
   else if (s.background) setTimeout(poll, 10000);  // older games being reviewed slowly in the background
@@ -556,7 +609,7 @@ def fetch_games(user, count, skip=0):
     reviewed, unfinished = set(), {}
     for p in glob.glob(os.path.join(GAMES, "*.pgn")):
         gid = game_id(open(p, encoding="utf-8").read())
-        if gid and os.path.exists(p[:-4] + "_review.json"):
+        if gid and is_full_review(p[:-4] + "_review.json"):
             reviewed.add(gid)
         elif gid:
             unfinished[gid] = p
@@ -611,6 +664,8 @@ def main():
                     help="run politely: lowest CPU priority and 2 Stockfish threads (unless --threads is given)")
     ap.add_argument("--index", action="store_true", help="only rebuild index.html (the list of all reviews)")
     ap.add_argument("--progress", action="store_true", help="print PROGRESS i/n lines while analysing (for server.py)")
+    ap.add_argument("--no-quick", action="store_true",
+                    help=f"skip the quick look (a depth-{QUICK_DEPTH} page written first, in seconds)")
     ap.add_argument("--comment", action="store_true",
                     help="add 0-3 coach comments to the page via the Claude CLI (`claude -p`); with --rerender, "
                          "only if the saved data has none yet")
@@ -628,22 +683,46 @@ def main():
         todo = fetch_games(args.fetch, args.count, args.skip)
         if not todo:
             print("No new games to review.")
+        jobs = []
         for path, g, black in todo:
             path = path or save_game(g, black)
             print(f"\nSaved {os.path.relpath(path, HERE)} ({'Black' if black else 'White'})", flush=True)
-            analyze_game(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine,
-                                            comment=args.comment, progress=args.progress, threads=args.threads))
+            jobs.append(argparse.Namespace(pgn=path, html=None, black=black, depth=args.depth, engine=args.engine,
+                                           comment=args.comment, progress=args.progress, threads=args.threads))
+        if not (args.no_quick or args.background):
+            for job in jobs:  # every game viewable within seconds, then the full reviews, newest first
+                quick_look(job)
+        for job in jobs:
+            analyze_game(job)
         return
     if args.rerender:
         out = args.rerender.rsplit(".", 1)[0] + ".html"
         data = json.load(open(args.rerender))
+        pgn = args.rerender[:-len("_review.json")] + ".pgn" if args.rerender.endswith("_review.json") else ""
+        if "opening" not in data and os.path.exists(pgn):
+            game = chess.pgn.read_game(open(pgn, encoding="utf-8"))
+            if game and len(list(game.mainline_moves())) == len(data["moves"]):
+                add_game_info(data, game)
         if backfill_explanations(data, engine_path(args)):
             print("Added move explanations to the saved analysis.")
         if args.comment and "commentary" not in data:
             add_commentary(data)
         write_review(data, out)
         print(f"Review page: {out}"); return
+    if args.pgn and not (args.no_quick or args.background):
+        quick_look(args)
     analyze_game(args)
+
+
+def quick_look(args):
+    """Write a shallow (depth QUICK_DEPTH) review page right away, quietly; the full review replaces it."""
+    t = time.time()
+    q = argparse.Namespace(**vars(args))
+    q.quick, q.comment, q.progress = True, False, False
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = analyze_game(q)
+    if out:
+        print(f"Quick review ready ({time.time() - t:.0f}s): {out}", flush=True)
 
 
 def analyze_game(args):
@@ -659,13 +738,16 @@ def analyze_game(args):
     board = game.board()
     moves = list(game.mainline_moves())
 
-    # Analyse every position once (multipv 2 to detect "only moves").
+    # Analyse every position once (multipv 2 to detect "only moves"); the opening less deeply.
+    quick = getattr(args, "quick", False)
+    depth = min(args.depth, QUICK_DEPTH) if quick else args.depth
     infos = []
     for i in range(len(moves) + 1):
         if board.is_game_over():
             infos.append(None)
         else:
-            infos.append(engine.analyse(board, chess.engine.Limit(depth=args.depth), multipv=2))
+            d = min(depth, OPENING_DEPTH) if i < OPENING_PLIES else depth
+            infos.append(engine.analyse(board, chess.engine.Limit(depth=d), multipv=2))
         if getattr(args, "progress", False):
             print(f"PROGRESS {i + 1}/{len(moves) + 1}", flush=True)
         if i < len(moves):
@@ -675,7 +757,7 @@ def analyze_game(args):
     h = game.headers
     print(f"# {h.get('White','?')} ({h.get('WhiteElo','?')}) vs {h.get('Black','?')} ({h.get('BlackElo','?')})  "
           f"result {h.get('Result','?')}  {h.get('Termination','')}")
-    print(f"# Stockfish depth {args.depth}. Loss = drop in mover's win chance (percentage points).\n")
+    print(f"# Stockfish depth {depth} (opening {min(depth, OPENING_DEPTH)}). Loss = drop in mover's win chance (percentage points).\n")
     print(f"{'move':<12}{'class':<15}{'eval':>8}{'loss':>7}   best / line")
 
     board = game.board()
@@ -758,15 +840,19 @@ def analyze_game(args):
             "white": h.get("White", "White"), "black": h.get("Black", "Black"),
             "whiteElo": h.get("WhiteElo", ""), "blackElo": h.get("BlackElo", ""),
             "result": h.get("Result", ""), "termination": h.get("Termination", ""),
-            "date": h.get("Date", ""), "time": h.get("UTCTime", ""), "depth": args.depth, "flip": args.black,
+            "date": h.get("Date", ""), "time": h.get("UTCTime", ""), "depth": depth, "flip": args.black,
             "startFen": game.board().fen(), "moves": records,
             "accuracy": [round(sum(acc[c]) / max(1, len(acc[c])), 1) for c in (chess.WHITE, chess.BLACK)],
             "counts": [counts[chess.WHITE], counts[chess.BLACK]],
         }
+        add_game_info(data, game)
+        if quick:
+            data["quick"] = True
         if args.comment:
             add_commentary(data)
         write_review(data, out)
         print(f"\nReview page: {out}")
+    return out
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ class App:
         self.engine = None
         self.cache = {}
         self.job_lock = threading.Lock()
-        self.job = {"running": False, "message": "", "new": 0, "finished": 0, "last_check": 0, "error": ""}
+        self.job = {"running": False, "message": "", "new": 0, "ready": 0, "finished": 0, "last_check": 0, "error": ""}
         # Background reviews of older games: one low-priority analyze.py process at a time.
         self.bg_lock = threading.Lock()
         self.bg_proc = None
@@ -74,7 +74,7 @@ class App:
                 return {"started": False, "reason": "already running"}
             if not force and time.time() - self.job["last_check"] < self.args.min_interval:
                 return {"started": False, "reason": "checked recently"}
-            self.job.update(running=True, message="Checking chess.com for new games…", new=0, finished=0,
+            self.job.update(running=True, message="Checking chess.com for new games…", new=0, ready=0, finished=0,
                             error="", last_check=time.time())
         self.stop_backfill()  # the newest games get the whole CPU
         threading.Thread(target=self._run_check, daemon=True).start()
@@ -103,9 +103,13 @@ class App:
                     self.job["new"] += 1
                     opponents.append(line.split()[2])
                     self.job["message"] = f"Found {len(opponents)} new game{'s' if len(opponents) > 1 else ''}…"
+                elif line.startswith("Quick review ready"):
+                    self.job["ready"] += 1
+                    self.job["message"] = "Quick look ready, you can open the game. Full review starting…"
                 elif line.startswith("PROGRESS "):
                     done, total = map(int, line.split()[1].split("/"))
-                    self.job["message"] = f"Analysing {label()}: {round(100 * done / total)}%"
+                    self.job["message"] = (f"Full review of {label()}: {round(100 * done / total)}% "
+                                           f"(the quick look is already open-able)")
                 elif line.startswith("Writing coach"):
                     self.job["message"] = f"Writing coach's notes for {label()}…"
                 elif line.startswith("Review page:"):

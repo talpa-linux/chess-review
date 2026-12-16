@@ -55,6 +55,11 @@ user unit, so it is always on). With it running:
   resumes afterwards (an interrupted game is redone from its saved PGN). The index page shows its progress.
 - On a review page you can click or drag pieces (either side) to try other moves. The eval bar,
   best-move arrow and engine line update live; ← takes a move back, Esc returns to the game.
+- **Practice my mistakes** (P, like Lichess's "Learn from your mistakes"): steps through the user's own
+  Mistakes/Misses/Blunders; they play a move, the server checks it (best or within 5 win-% points counts).
+- **Show threat** (T): red dashed arrow for what the opponent would play if it were their move again.
+- The page also shows the opening name (from chess.com's ECOUrl) and time spent per move (from `[%clk]`);
+  `--rerender` fills both in for older reviews from their saved PGN.
   Opened as a plain file (no server), the pages still work but pieces can't be moved.
 
 ## Coach's notes on the page (`--comment`)
@@ -73,6 +78,10 @@ or fails, the page just has no notes. With `--rerender`, it only adds notes when
    ```bash
    .venv/bin/python analyze.py games/<name>.pgn --depth 18 [--black]
    ```
+   It first writes a **quick look** (depth 10, about a second) and prints `Quick review ready: <page>`; open
+   that page straight away (run the command in the background). The full review then overwrites it, and an open
+   page switches over by itself, staying on the same move. `--no-quick` skips the quick look (`--background`
+   never does one). In both passes the first 3 moves each are analysed at depth 12 at most.
    Output: a text table in the terminal, `games/<name>_review.html` (the graphical review) and
    `games/<name>_review.json` (saved analysis data).
 4. Open the review page for the user (built-in browser/preview if available, otherwise `xdg-open` / `open` /
